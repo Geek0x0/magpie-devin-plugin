@@ -373,6 +373,7 @@ const stopReasonMap = { end_turn: "end_turn", max_tokens: "max_tokens", cancelle
 // to `emit`. Resolves with the final {stopReason, usage}.
 async function streamTurn(acp, sessionId, promptBlocks, emit) {
   const toolOpen = new Map() // toolCallId -> index assigned for content_block ordering
+  const toolOutput = new Map() // toolCallId -> latest non-empty output text seen across tool_call_update events
   let blockIndex = 0
   let textBlockOpen = false
   const openTextBlock = () => {
@@ -410,13 +411,18 @@ async function streamTurn(acp, sessionId, promptBlocks, emit) {
         break
       }
       case "tool_call_update": {
+        // output arrives on intermediate in_progress updates; the terminal
+        // completed/failed update usually carries no content of its own, so
+        // accumulate as updates come in and read back the latest on completion
+        const chunk = (u.content ?? [])
+          .map((c) => (c.content?.content?.type === "text" ? c.content.content.text : c.content?.type === "text" ? c.content.text : ""))
+          .filter(Boolean)
+          .join("\n")
+        if (chunk) toolOutput.set(u.toolCallId, chunk)
         if (u.status !== "completed" && u.status !== "failed") break
         const idx = toolOpen.get(u.toolCallId)
         if (idx === undefined) break
-        const text = (u.content ?? [])
-          .map((c) => (c.content?.type === "text" ? c.content.text : ""))
-          .filter(Boolean)
-          .join("\n")
+        const text = toolOutput.get(u.toolCallId) ?? ""
         const resultIdx = blockIndex++
         emit({
           type: "content_block_start",
