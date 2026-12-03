@@ -8,12 +8,12 @@ Use the local Devin CLI through ACP (Agent Client Protocol). The plugin runs the
 
 - The `devin` CLI installed and on `PATH` (or set `DEVIN_ACP_CLI_PATH`).
 - Run `devin auth login` first. The plugin only detects login state; when signed out or expired it returns 401 with `X-Magpie-Sign-In: expired`.
-- `bwrap` (bubblewrap) on Linux; seatbelt on macOS.
+- Sandbox prerequisites are determined by the `devin` CLI itself (usually `bwrap` on Linux, seatbelt on macOS); the plugin only passes `--sandbox`.
 
 ## How it runs
 
 - In-process only (`--process-model in-process`). No daemon, no `session/load`.
-- `--sandbox` is on by default. If the sandbox is unavailable (e.g. `bwrap` missing) the plugin returns 503; it never silently degrades to unsandboxed.
+- `--sandbox` is on by default. If the sandbox fails to start the plugin returns 503 (detected from the error text `devin` returns); it does not automatically retry without the sandbox.
 - State lives in `$XDG_CACHE_HOME/magpie/devin-acp` (default `~/.cache/magpie/devin-acp`), never in the project directory.
 
 ## Options

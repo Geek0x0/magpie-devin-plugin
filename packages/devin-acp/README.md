@@ -8,12 +8,12 @@
 
 - 已安装 `devin` CLI 并在 `PATH` 中（或设置 `DEVIN_ACP_CLI_PATH`）。
 - 先执行 `devin auth login`。插件只检测登录状态；未登录或过期时返回 401 并带 `X-Magpie-Sign-In: expired`。
-- Linux 需要 `bwrap`（bubblewrap），macOS 使用 seatbelt。
+- 沙箱前置条件由 `devin` CLI 自身决定（Linux 上通常是 `bwrap`，macOS 用 seatbelt），插件只负责传 `--sandbox`。
 
 ## 运行方式
 
 - 只支持 in-process（`--process-model in-process`），不使用 daemon，也不使用 `session/load`。
-- 默认开启 `--sandbox`。沙箱不可用（例如缺少 `bwrap`）时返回 503，绝不会静默降级为无沙箱。
+- 默认开启 `--sandbox`。沙箱启动失败时插件返回 503（依据 devin 返回的错误信息识别），不会自动改为无沙箱重试。
 - 状态目录：`$XDG_CACHE_HOME/magpie/devin-acp`（缺省 `~/.cache/magpie/devin-acp`），绝不写入项目目录。
 
 ## 选项

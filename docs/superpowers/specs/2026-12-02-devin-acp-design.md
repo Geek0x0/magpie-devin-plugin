@@ -215,7 +215,7 @@ export default {
 export const _internal = { parseCatalog, buildAnthropicBody, ... }   // 测试用
 ```
 
-**所有真实初始化都在 `server()` 里做**：解析 state 目录（`input.directory`）、注册
+**所有真实初始化都在 `server()` 里做**：解析 state 目录（`resolveStateDir()`：`DEVIN_ACP_STATE_DIR` → `$XDG_CACHE_HOME/magpie/devin-acp` → `~/.cache/magpie/devin-acp`）、注册
 `process.on("exit"/"SIGINT"/"SIGTERM")` 清理、建立模型缓存路径。放进 `setup` 在 magpie 下
 是死代码，§12 的清理和 §8.2 的状态目录都会失效。
 
