@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AcpClient } from "./acp/client.ts";
@@ -12,6 +12,8 @@ import { forgetUsage } from "./usage.ts";
 export const IDLE_MS = 600_000;
 export const MAX_LIVE = 8;
 const SWEEP_INTERVAL_MS = 30_000;
+/** Workspace dirs older than this are leftovers of a crashed host. */
+export const STALE_WS_MS = 24 * 60 * 60 * 1000;
 
 const PROXY = fileURLToPath(new URL("../mcp-stdio-proxy.cjs", import.meta.url));
 
@@ -73,6 +75,25 @@ const registeredPools = new Set<Pool>();
 let sweepTimer: NodeJS.Timeout | null = null;
 let signalsInstalled = false;
 
+/** Synchronously SIGKILL every live session's process group across all pools. */
+export function killAllSync(): void {
+  for (const pool of registeredPools) pool.killAllSync();
+}
+
+/**
+ * Signal handler factory: kill every process group synchronously, drop this
+ * listener, then re-raise the signal so the default termination still
+ * happens — unless the host installed its own handler, which then decides.
+ */
+export function signalHandler(sig: NodeJS.Signals): () => void {
+  const handler = (): void => {
+    killAllSync();
+    process.removeListener(sig, handler);
+    if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+  };
+  return handler;
+}
+
 function ensureModuleCleanup(): void {
   if (!sweepTimer) {
     sweepTimer = setInterval(() => {
@@ -82,13 +103,43 @@ function ensureModuleCleanup(): void {
   }
   if (!signalsInstalled) {
     signalsInstalled = true;
-    const shutdownAll = (): void => {
-      for (const pool of registeredPools) void pool.shutdown().catch(() => {});
-    };
-    process.on("exit", shutdownAll);
-    process.on("SIGINT", shutdownAll);
-    process.on("SIGTERM", shutdownAll);
+    // `exit` listeners must be synchronous: anything awaited never runs.
+    process.on("exit", killAllSync);
+    process.on("SIGINT", signalHandler("SIGINT"));
+    process.on("SIGTERM", signalHandler("SIGTERM"));
   }
+}
+
+/**
+ * Remove `ws/` entries older than `maxAgeMs` (by mtime), skipping `keep`.
+ * Best effort: never throws.
+ */
+export async function sweepStaleWorkspaces(
+  wsDir: string,
+  opts: { now?: number; maxAgeMs?: number; keep?: Set<string> } = {},
+): Promise<string[]> {
+  const now = opts.now ?? Date.now();
+  const maxAge = opts.maxAgeMs ?? STALE_WS_MS;
+  const removed: string[] = [];
+  let names: string[];
+  try {
+    names = await readdir(wsDir);
+  } catch {
+    return removed;
+  }
+  for (const name of names) {
+    const path = join(wsDir, name);
+    if (opts.keep?.has(path)) continue;
+    try {
+      const st = await stat(path);
+      if (now - st.mtimeMs <= maxAge) continue;
+      await rm(path, { recursive: true, force: true });
+      removed.push(path);
+    } catch {
+      // vanished or unreadable; skip
+    }
+  }
+  return removed;
 }
 
 /**
@@ -113,14 +164,15 @@ async function permissionReply(request: {
  * model/tool hashes — the language model (T8) decides when to evict and
  * rebuild for a changed model or tool set.
  *
- * Teardown order on eviction: stop the MCP bridge first (closing pending
- * tool-call transports), then SIGKILL the whole detached process group, then
- * remove the session's private cwd workspace.
+ * Teardown order on eviction: SIGKILL the whole detached process group
+ * synchronously, then stop the MCP bridge (closing pending tool-call
+ * transports), then remove the session's private cwd workspace.
  */
 export class Pool {
   private readonly cfg: PoolConfig;
   private readonly sessions = new Map<string, Session>();
   private shutdownPromise: Promise<void> | null = null;
+  private staleSweep: Promise<unknown> | null = null;
 
   constructor(cfg: PoolConfig) {
     this.cfg = cfg;
@@ -164,6 +216,10 @@ export class Pool {
 
     const wsDir = join(this.cfg.stateDir, "ws");
     await mkdir(wsDir, { recursive: true });
+    this.staleSweep ??= sweepStaleWorkspaces(wsDir, {
+      keep: new Set([...this.sessions.values()].map((s) => s.cwd)),
+    });
+    await this.staleSweep;
     const cwd = await mkdtemp(join(wsDir, "s-"));
 
     const bridge = await McpBridge.start({ tools: opts.tools });
@@ -218,8 +274,9 @@ export class Pool {
   }
 
   /**
-   * Evict one session: bridge first (pending tools/call transports close
-   * here), then the whole detached process group, then the workspace cwd.
+   * Evict one session: the whole detached process group first (synchronously),
+   * then the bridge (pending tools/call transports close here), then the
+   * workspace cwd.
    * Never throws — teardown continues past individual failures.
    */
   async evict(key: string, expected?: Session): Promise<void> {
@@ -228,12 +285,14 @@ export class Pool {
     if (expected && session !== expected) return;
     this.sessions.delete(key);
 
-await session.bridge.stop().catch(() => {});
+    // Kill first and synchronously: a caller that never awaits (exit path,
+    // fire-and-forget eviction) must still not leak the process group.
     // No `client.close()` here: the group SIGKILL is the teardown, and the
     // transport's exit handler rejects its own pending requests when the
     // child dies. close() would also null the child reference, which the
     // lifecycle contract needs intact for liveness inspection.
     this.killProcessGroup(session);
+    await session.bridge.stop().catch(() => {});
     await rm(session.cwd, { recursive: true, force: true }).catch(() => {});
   }
 
@@ -261,6 +320,11 @@ await session.bridge.stop().catch(() => {});
       registeredPools.delete(this);
     })();
     return this.shutdownPromise;
+  }
+
+  /** SIGKILL every session's process group without awaiting anything. */
+  killAllSync(): void {
+    for (const session of this.sessions.values()) this.killProcessGroup(session);
   }
 
   private killProcessGroup(session: Session): void {

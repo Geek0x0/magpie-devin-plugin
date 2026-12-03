@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, utimesSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BridgeCall } from "../src/bridge.ts";
-import { Pool, type PoolConfig, spawnDevin } from "../src/pool.ts";
+import { Pool, type PoolConfig, signalHandler, spawnDevin, sweepStaleWorkspaces } from "../src/pool.ts";
 import type { SessionMode } from "../src/types.ts";
 import { buildUsage, recordUsage } from "../src/usage.ts";
 
@@ -196,6 +196,91 @@ describe("Pool", () => {
     expect(existsSync(cwd)).toBe(false);
     await waitFor(() => !isRunning(s));
     expect(isRunning(s)).toBe(false);
+  });
+
+  it("kills the process group synchronously before any await in evict", async () => {
+    const s = await pool.acquire("sync", opts());
+    const pid = (s.client as any).rpc.child.pid as number;
+    const order: string[] = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation(((p: number, sig?: string) => {
+      order.push(`kill ${p} ${sig}`);
+      return true;
+    }) as never);
+    const stop = vi.spyOn(s.bridge, "stop").mockImplementation(async () => {
+      order.push("bridge.stop");
+    });
+    try {
+      const pending = pool.evict("sync");
+      // Nothing awaited yet: the group kill must already have happened.
+      expect(order[0]).toBe(`kill ${-pid} SIGKILL`);
+      await pending;
+      expect(order.indexOf("bridge.stop")).toBeGreaterThan(0);
+    } finally {
+      kill.mockRestore();
+      stop.mockRestore();
+    }
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+  });
+
+  it("killAllSync kills every live group without awaiting", async () => {
+    const s = await pool.acquire("all", opts());
+    pool.killAllSync();
+    await waitFor(() => !isRunning(s));
+  });
+
+  it("signal handler kills groups, removes itself and re-raises the signal", async () => {
+    const s = await pool.acquire("sig", opts());
+    const pid = (s.client as any).rpc.child.pid as number;
+    const calls: Array<[number, unknown]> = [];
+    const realKill = process.kill.bind(process);
+    const kill = vi.spyOn(process, "kill").mockImplementation(((p: number, sig?: string) => {
+      calls.push([p, sig]);
+      if (p === process.pid) return true;
+      return realKill(p, sig as never);
+    }) as never);
+    const before = process.listenerCount("SIGUSR2");
+    const h = signalHandler("SIGUSR2");
+    process.on("SIGUSR2", h);
+    try {
+      h();
+      expect(calls[0]).toEqual([-pid, "SIGKILL"]);
+      expect(calls.at(-1)).toEqual([process.pid, "SIGUSR2"]);
+      expect(process.listenerCount("SIGUSR2")).toBe(before);
+    } finally {
+      process.removeListener("SIGUSR2", h);
+      kill.mockRestore();
+    }
+    await waitFor(() => !isRunning(s));
+  });
+
+  it("removes workspace entries older than 24h at startup", async () => {
+    const c = cfg();
+    const ws = join(c.stateDir, "ws");
+    const old = join(ws, "s-old");
+    const fresh = join(ws, "s-fresh");
+    mkdirSync(old);
+    mkdirSync(fresh);
+    const past = (Date.now() - 25 * 60 * 60 * 1000) / 1000;
+    utimesSync(old, past, past);
+    const p = poolWith(c);
+    const s = await p.acquire("k", opts());
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+    expect(existsSync(s.cwd)).toBe(true);
+  });
+
+  it("sweepStaleWorkspaces keeps protected and young entries", async () => {
+    const ws = join(cfg().stateDir, "ws");
+    for (const n of ["a", "b", "c"]) mkdirSync(join(ws, n));
+    const removed = await sweepStaleWorkspaces(ws, {
+      now: Date.now() + 2 * 24 * 60 * 60 * 1000,
+      keep: new Set([join(ws, "b")]),
+    });
+    expect(removed.sort()).toEqual([join(ws, "a"), join(ws, "c")]);
+    expect(existsSync(join(ws, "b"))).toBe(true);
+    expect(await sweepStaleWorkspaces(join(ws, "missing"))).toEqual([]);
   });
 
   it("answers permission requests with the first allow option", async () => {
