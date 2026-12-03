@@ -1,0 +1,31 @@
+{
+  "families": [
+    {
+      "family_label": "SWE-2",
+      "family_uid": "swe-2",
+      "slug": "swe-2",
+      "aliases": ["swe"],
+      "variants": [
+        {
+          "model_uid": "swe-2-high",
+          "label": "SWE-2 High",
+          "max_context_tokens": 262000,
+          "max_output_tokens": 128000,
+          "cost_tier": "Free",
+          "is_new": false,
+          "is_beta": false
+        },
+        {
+          "model_uid": "swe-2-medium-lightning",
+          "label": "SWE-2 Medium Ultrafast",
+          "max_context_tokens": 262144,
+          "max_output_tokens": 128000,
+          "cost_tier": "High cost",
+          "cost_summary": "$1 / 1M Input · $0.1 / 1M Cached input · $5 / 1M Output",
+          "is_new": false,
+          "is_beta": false
+        }
+      ]
+    }
+  ]
+}

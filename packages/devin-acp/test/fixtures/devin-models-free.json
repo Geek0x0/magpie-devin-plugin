@@ -1,0 +1,30 @@
+{
+  "families": [
+    {
+      "family_label": "SWE-2.1",
+      "family_uid": "swe-2-1",
+      "slug": "swe-2.1",
+      "aliases": [],
+      "variants": [
+        {
+          "model_uid": "swe-2-1-medium",
+          "label": "SWE-2.1 Medium",
+          "max_context_tokens": 262144,
+          "max_output_tokens": 65536,
+          "cost_tier": "Free",
+          "is_new": false,
+          "is_beta": false
+        },
+        {
+          "model_uid": "swe-2-1-low-lightning",
+          "label": "SWE-2.1 Ultrafast Low",
+          "max_context_tokens": 262144,
+          "max_output_tokens": 65536,
+          "cost_tier": "High cost",
+          "is_new": false,
+          "is_beta": false
+        }
+      ]
+    }
+  ]
+}

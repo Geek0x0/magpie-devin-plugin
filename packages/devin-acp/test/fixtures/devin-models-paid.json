@@ -1,0 +1,40 @@
+{
+  "families": [
+    {
+      "family_label": "Claude Opus 5",
+      "family_uid": "claude-opus-5",
+      "slug": "claude-opus-5",
+      "aliases": ["opus"],
+      "variants": [
+        {
+          "model_uid": "claude-opus-5-medium",
+          "label": "Claude Opus 5 Medium",
+          "max_context_tokens": 1000000,
+          "max_output_tokens": 128000,
+          "cost_tier": "High cost",
+          "cost_summary": "$5 / 1M Input · $0.5 / 1M Cached input · $25 / 1M Output",
+          "is_new": false,
+          "is_beta": false
+        }
+      ]
+    },
+    {
+      "family_label": "Fusion",
+      "family_uid": "fusion",
+      "slug": "fusion",
+      "aliases": [],
+      "variants": [
+        {
+          "model_uid": "fusion-claude-opus-5-5-medium-fast-sidekick-swe-2-medium",
+          "label": "Fusion (Claude Opus 5.5 Medium Fast + SWE-2 Medium)",
+          "description": "Pairs frontier intelligence with cost-efficient execution",
+          "max_context_tokens": 1000000,
+          "cost_tier": "High cost",
+          "cost_summary": "$8 / 1M Input · $0.4 / 1M Cached input · $40 / 1M Output · Sidekick: Free",
+          "is_new": false,
+          "is_beta": false
+        }
+      ]
+    }
+  ]
+}
