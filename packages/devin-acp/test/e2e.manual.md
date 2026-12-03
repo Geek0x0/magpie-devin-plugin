@@ -3,13 +3,25 @@
 - Date: 2026-12-02/03 (machine clock 2026-12-03 UTC)
 - devin: devin 3000.16.11 (75828d707425)
 - magpie: 0.1.5445
-- Code: 000656e (final: batch resume fix on top of the whole-branch fix wave 9424af9..d08f6a2)
+- Code: 4afb64f (main: three-reviewer fix wave e974f9d..4afb64f)
 - Model: `swe-2-1-medium` (first non-adaptive/fusion id of 121 from `hooks.provider.models`)
 - Script: `test/e2e.manual.mjs` (`bun test/e2e.manual.mjs`; `ONLY="a,b"` selects checks). Fresh temp state dir under /tmp/opencode per run.
-- Final run (post-fix): /tmp/opencode/e2e-postfix.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL.
-- Prior run (before the whole-branch fix wave): /tmp/opencode/e2e-run6.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL.
+- Final run (post three-reviewer fixes): /tmp/opencode/e2e-reviewfix.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL.
+- Prior run (post whole-branch fix wave): /tmp/opencode/e2e-postfix.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL.
 
-## Checks (run7, final code 000656e)
+## Checks (run8, final code 4afb64f)
+| Check | Result | Assertions and evidence |
+|---|---|---|
+| streaming | PASS | status 200; first text_delta 4470ms, message_stop 7022ms, gap 2552ms (>=300ms); 102 text_delta events (>=3 required). |
+| bridge tool | PASS | stop1=tool_use; id `3093a65a-4356-47d3-9715-e3c65fef11da` is in the active turn's pending set; parkedCount=1; tool_result then end_turn "done"; same sessionId (`crocus-pendulum`) and pid 128974. |
+| identical-args parallel tools | **NOT EXERCISED** | 3 attempts; batch counts [0,0,0] (the model issued no bridged tool_use in the turn). Collision handling is covered by unit test test/bridge.test.ts "routes identical-argument parallel calls". |
+| parked continuation survives 90s | PASS | stop1=tool_use; parkedCount=1 right after park and still 1 after 90s; pid 131951 unchanged, sessionId `like-town` unchanged; then end_turn "done" (resumed, not rebuilt). |
+| abort | PASS | aborted at 2001ms, stream ended 2001ms (0ms after abort), no hang; follow-up took the new_turn path on the same session: sessionId `skillful-echium` and pid 134022 unchanged; end_turn "OK". |
+| 401 | PASS | status 401, X-Magpie-Sign-In: expired. |
+| restart recovery | PASS | kill -9 pid 134328; first request after the kill: 200, end_turn, "PINEAPPLE", new pid 134789. |
+| no orphans | PASS | forced single evict: pid 135174 gone, its cwd removed; then pool.shutdown(): all 10 tracked pids dead, no session cwd left. |
+
+## Checks (run7, code 000656e)
 | Check | Result | Assertions and evidence |
 |---|---|---|
 | streaming | PASS | status 200; first text_delta 18045ms, message_stop 47444ms, gap 29399ms (>=300ms); 103 text_delta events (>=3 required); 111 SSE events. |
@@ -40,6 +52,7 @@
 | no orphans | PASS | forced single evict: pid 677190 gone, its cwd removed, session removed; then pool.shutdown(): all 10 tracked pids dead, no session cwd left. (No cmdline/pgrep filter: devin's argv does not contain the state dir.) |
 
 ## Notes
+- run8 re-ran the same 8 checks on the three-reviewer fix wave (resume requires a parked turn, trailing tool-result run, duplicate no-op, teardown clears timers/pending/unparks, group-kill on failed startup, `metadata.session_id`, shared `isToolResultOnly`, `forgetUsage` on evict/shutdown, URL image fetch→base64, model ordering/`free`, usage degrade). 197 unit tests pass; no regression.
 - run7 re-ran the same 8 checks after the whole-branch fix wave (C1 cancelled-body recovery, system prompt, raw per-call usage, post-park tool delivery, cancel-before-next, sync group kill + ws sweep, env-token bridge, sandbox api_error, busy-session eviction, cancelled-first-turn history, shared pool) and the batch-resume fix (000656e). No regression; restart recovery still passes on the first request after the kill.
 - Before the eviction fix (run3), restart recovery failed on the first request after the kill; fixed by 5f07b5c, passing since run4.
 - run4 streaming gap was 278ms on a 100-number prompt (model speed); prompt lengthened to 300 numbers, 300ms threshold unchanged.
