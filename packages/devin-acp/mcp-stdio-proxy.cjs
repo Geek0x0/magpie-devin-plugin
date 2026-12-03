@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Tiny stdio<->TCP proxy for the magpie-devin MCP bridge. Devin's `devin acp`
 // spawns this as an MCP server's `command`; it holds no state of its own.
-// Usage: mcp-stdio-proxy.cjs <port> <token>
+// Usage: MAGPIE_BRIDGE_TOKEN=<token> mcp-stdio-proxy.cjs <port>
+// (a trailing <token> argument is still accepted for old callers, but argv
+// is world-readable in /proc/<pid>/cmdline, so the env is preferred).
 //
 // On connect the proxy writes the token handshake line ITSELF — the MCP
 // client speaking stdio never sees it — then forwards bytes both ways:
@@ -11,9 +13,9 @@
 const net = require('node:net')
 
 const port = Number(process.argv[2])
-const token = process.argv[3]
+const token = process.env.MAGPIE_BRIDGE_TOKEN || process.argv[3]
 if (!port || !token) {
-  process.stderr.write('mcp-stdio-proxy: usage: mcp-stdio-proxy.cjs <port> <token>\n')
+  process.stderr.write('mcp-stdio-proxy: usage: MAGPIE_BRIDGE_TOKEN=<token> mcp-stdio-proxy.cjs <port>\n')
   process.exit(1)
 }
 

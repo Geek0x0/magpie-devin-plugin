@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, utimesSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, utimesSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -281,6 +281,15 @@ describe("Pool", () => {
     expect(removed.sort()).toEqual([join(ws, "a"), join(ws, "c")]);
     expect(existsSync(join(ws, "b"))).toBe(true);
     expect(await sweepStaleWorkspaces(join(ws, "missing"))).toEqual([]);
+  });
+
+  it("passes the bridge token in the MCP server env, never in argv", async () => {
+    const s = await pool.acquire("tok", opts());
+    const trace = JSON.parse(readFileSync(process.env.DEVIN_ACP_TRACE!, "utf8"));
+    const servers = trace.mcpServers as Array<{ args: string[]; env: Array<{ name: string; value: string }> }>;
+    expect(servers).toHaveLength(1);
+    expect(servers[0].args.join(" ")).not.toContain(s.bridge.token);
+    expect(servers[0].env).toEqual([{ name: "MAGPIE_BRIDGE_TOKEN", value: s.bridge.token }]);
   });
 
   it("answers permission requests with the first allow option", async () => {

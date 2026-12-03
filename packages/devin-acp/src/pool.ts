@@ -241,8 +241,10 @@ export class Pool {
           {
             name: bridge.serverName,
             command: process.execPath,
-            args: [PROXY, String(bridge.port), bridge.token],
-            env: [],
+            // The token rides in env, never argv: argv is world-readable
+            // through /proc/<pid>/cmdline.
+            args: [PROXY, String(bridge.port)],
+            env: [{ name: "MAGPIE_BRIDGE_TOKEN", value: bridge.token }],
           },
         ],
         mode,

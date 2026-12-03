@@ -50,11 +50,14 @@ type ProxyClient = {
 };
 
 /** Spawn the stdio proxy and speak newline-delimited JSON-RPC over its stdio. */
-async function connectProxy(b: McpBridge): Promise<ProxyClient> {
+async function connectProxy(b: McpBridge, opts: { legacyArgv?: boolean } = {}): Promise<ProxyClient> {
   const proxyPath = fileURLToPath(new URL("../mcp-stdio-proxy.cjs", import.meta.url));
-  const child = spawn(process.execPath, [proxyPath, String(b.port), b.token], {
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  const args = opts.legacyArgv ? [proxyPath, String(b.port), b.token] : [proxyPath, String(b.port)];
+  const env = { ...process.env };
+  if (opts.legacyArgv) delete env.MAGPIE_BRIDGE_TOKEN;
+  else env.MAGPIE_BRIDGE_TOKEN = b.token;
+  const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "pipe"], env });
+  if (!opts.legacyArgv) expect(child.spawnargs.join(" ")).not.toContain(b.token);
   children.push(child);
 
   let buf = "";
@@ -186,6 +189,12 @@ describe("McpBridge", () => {
   it("proxy sends the token handshake itself", async () => {
     const b = await startBridge([]);
     const c = await connectProxy(b);
+    expect(await c.listTools()).toEqual([]);
+  });
+
+  it("proxy still accepts the token as a legacy argv argument", async () => {
+    const b = await startBridge([]);
+    const c = await connectProxy(b, { legacyArgv: true });
     expect(await c.listTools()).toEqual([]);
   });
 

@@ -195,7 +195,14 @@ type McpClient = {
 };
 
 function spawnMcpClient(spec: McpServerSpec): McpClient {
-  const child: ChildProcessWithoutNullStreams = spawn(spec.command, spec.args, { stdio: ["pipe", "pipe", "pipe"] });
+  // ACP passes stdio MCP env as [{name, value}] pairs on top of the agent's env.
+  const extra = Object.fromEntries(
+    (Array.isArray(spec.env) ? (spec.env as Array<{ name: string; value: string }>) : []).map((e) => [e.name, e.value]),
+  );
+  const child: ChildProcessWithoutNullStreams = spawn(spec.command, spec.args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, ...extra },
+  });
   let buf = "";
   let nextId = 1;
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
@@ -426,6 +433,9 @@ async function handleLine(line: string): Promise<void> {
     const sessionId = `session-${nextSessionId++}`;
     const mcpServers = Array.isArray(message.params?.mcpServers) ? message.params.mcpServers : [];
     sessions.set(sessionId, { sessionId, cwd: String(message.params?.cwd ?? ""), mcpServers, cancelled: false });
+    writeTraceEvent((t) => {
+      (t as Trace & { mcpServers?: unknown[] }).mcpServers = mcpServers;
+    });
     const configOptions = buildConfigOptions(modelOptions[0]);
     writeTraceEvent((t) => t.configOptions.push(configOptions));
     reply(message.id, {
