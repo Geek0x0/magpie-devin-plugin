@@ -1,31 +1,30 @@
 # devin-acp end-to-end verification (real machine)
 
-- Date: 2026-12-02 (machine clock 2026-12-03 UTC)
+- Date: 2026-12-02/03 (machine clock 2026-12-03 UTC)
 - devin: devin 3000.16.11 (75828d707425)
 - magpie: 0.1.5445
-- Code: 5f07b5c (includes "evict dead sessions on acquire")
+- Code: 7e87f0c (eviction hardening on top of 5f07b5c)
 - Model: `swe-2-1-medium` (first non-adaptive/fusion id of 121 from `hooks.provider.models`)
-- Script: `test/e2e.manual.mjs` (`bun test/e2e.manual.mjs`; `ONLY="a,b"` selects checks). State dir: fresh temp dir under /tmp/opencode per run.
-- Final run: /tmp/opencode/e2e-run5.log, exit 0, 8/8 PASS.
+- Script: `test/e2e.manual.mjs` (`bun test/e2e.manual.mjs`; `ONLY="a,b"` selects checks). Fresh temp state dir under /tmp/opencode per run.
+- Final run: /tmp/opencode/e2e-run6.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL. A second run of only the parallel check (same code) was also NOT EXERCISED.
 
 ## Install into magpie
 - `magpie plugin add ./packages/devin-acp`: id `devin-acp`, 121 models, "not signed in".
 - `magpie plugin login devin-acp` completes non-interactively: "signed in to Devin (ACP)", list shows the account email. `logout` returns it to "not signed in". Plugin removed afterwards with `magpie plugin rm devin-acp`.
 
-## Checks (run5)
-| Check | Result | Evidence |
+## Checks (run6)
+| Check | Result | Assertions and evidence |
 |---|---|---|
-| streaming | PASS | first text_delta 5817ms, message_stop 8197ms, gap 2380ms (>=300ms required). |
-| bridge tool | PASS | tool_use id is UUID `4000d8a6-fb40-4bf0-bf1e-0db221659076`, parked=1; tool_result resumed to end_turn "done", same sessionId (`bubbly-force`) and same pid 643593. |
-| identical-args parallel tools | PASS | distinct ids `d3e8e003-...` / `22fc6e18-...`; results "one"/"two" reached own calls, final text "one, two". |
-| parked continuation survives 90s | PASS | parkedBefore=1, pid 644893 alive after 90s, then end_turn "done". |
-| abort | PASS | aborted at 2001ms, stream ended 2002ms, parkedCount 0, follow-up end_turn "OK". |
+| streaming | PASS | status 200; first text_delta 9177ms, message_stop 12850ms, gap 3673ms (>=300ms); 104 text_delta events (>=3 required). |
+| bridge tool | PASS | stop=tool_use; id is UUID `41efd9bb-d4e2-42c3-b172-753187b1b3fe` and is in the active turn's pending set; parkedCount=1; tool_result then end_turn "done"; same sessionId (`pollen-boursin`) and pid 666654. |
+| identical-args parallel tools | **NOT EXERCISED** | 3 attempts with a prompt demanding two identical-arg calls in one step; batch counts [0,0,0] (the model issued no bridged tool_use in the turn). The real-machine parallel path was NOT exercised. Collision handling is covered only by unit test test/bridge.test.ts "routes identical-argument parallel calls". Earlier runs where the model made one call per step (batch count 1) are not parallel evidence and are not counted. |
+| parked continuation survives 90s | PASS | stop1=tool_use; parkedCount=1 right after park and still 1 after 90s; pid 668794 unchanged, sessionId `unique-salsa` unchanged, alive after 90s; then end_turn "done" (resumed, not rebuilt). |
+| abort | PASS | aborted at 2001ms, stream ended 1ms after abort; follow-up built from the real history [u1, a1, u3] (partial text was 0 chars, so history is consistent with the recorded hash) went the new_turn path on the same session: sessionId `granite-moonflower` and pid 673978 unchanged; end_turn "OK". No parking assertion (request has no tools). |
 | 401 | PASS | status 401, X-Magpie-Sign-In: expired (wrapper CLI printing "Not logged in"). |
-| restart recovery | PASS | kill -9 pid 647735; first request after the kill: 200, end_turn, "PINEAPPLE", new pid 648055. |
-| no orphans | PASS | all 8 tracked pids dead after pool.shutdown(); no pgrep/cwd match under the state dir. |
+| restart recovery | PASS | kill -9 pid 674299; first request after the kill: 200, end_turn, "PINEAPPLE", new pid 674589. |
+| no orphans | PASS | forced single evict: pid 677190 gone, its cwd removed, session removed; then pool.shutdown(): all 10 tracked pids dead, no session cwd left. (No cmdline/pgrep filter: devin's argv does not contain the state dir.) |
 
 ## Notes
-- Before the fix (run3) restart recovery failed: the first request after the kill returned `error: ACP child exited (SIGKILL)`; only the resend recovered. Fixed by 5f07b5c.
-- run4 (/tmp/opencode/e2e-run4.log) was 7/8: streaming gap was 278ms with the 100-number prompt (model speed, threshold unchanged at 300ms). The prompt was lengthened to 300 numbers; threshold not changed.
-- identical-args parallel tools depends on the model choosing two calls in one step; it failed in 2 of 4 early runs on model behaviour and passed in the last 3 after the prompt was tightened.
-- abort check shows partialChars=0 in some runs because the model emits no text within 2s; the abort/parked/follow-up assertions are unaffected (run4 had 162 chars).
+- Before the eviction fix (run3), restart recovery failed on the first request after the kill; fixed by 5f07b5c, passing since run4.
+- run4 streaming gap was 278ms on a 100-number prompt (model speed); prompt lengthened to 300 numbers, 300ms threshold unchanged.
+- abort partialChars is 0 here: the model emits no text within 2s. The follow-up therefore uses the history with an empty assistant text, which still matches the session's recorded hash; that path (new_turn, same pid and session) is what was asserted.
