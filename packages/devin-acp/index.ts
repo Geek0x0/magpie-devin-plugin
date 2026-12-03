@@ -13,8 +13,13 @@ function maxLive(): number {
   return Number.isFinite(n) && n > 0 ? n : MAX_LIVE
 }
 
+// One live pool per module: a repeated server() call (e.g. new settings)
+// replaces it and shuts the old one down instead of leaking its processes.
+let current: Pool | undefined
+
 async function server(input: PluginInput, options?: PluginOptions) {
   const settings = contract.settingsOf(input ?? {}, options)
+  const previous = current
   const pool = new Pool({
     binary: cliPath(),
     stateDir: contract.resolveStateDir(),
@@ -23,9 +28,11 @@ async function server(input: PluginInput, options?: PluginOptions) {
     maxLive: maxLive(),
     idleMs: IDLE_MS,
   })
+  current = pool
+  if (previous) await previous.shutdown().catch(() => {})
   const fetchImpl = buildFetch({ pool, options: settings, readAuthStatus: () => readAuthStatus() })
   return buildHooks(input, options, { fetchImpl })
 }
 
 export default { id: PROVIDER_ID, setup, server }
-export const _internal = { ...contract, BASE: BASE_URL, PROVIDER_ID, buildHooks }
+export const _internal = { ...contract, BASE: BASE_URL, PROVIDER_ID, buildHooks, currentPool: () => current }
