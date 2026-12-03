@@ -201,7 +201,10 @@ export function buildFetch(deps: {
         },
         end(r) {
           try {
-            if (r !== "cancelled") {
+            // A cancelled first turn still left its prompt in Devin's history:
+            // record it so a different next request rebuilds instead of
+            // appending to that stale history.
+            if (r !== "cancelled" || session.historyHash === "") {
               session.historyHash = historyHashOf(parsed.messages, system)
               session.toolHash = toolHash
             }

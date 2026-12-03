@@ -345,6 +345,41 @@ describe("fetch", () => {
     expect(b.status).toBe(200)
   })
 
+  it("rebuilds after a cancelled first turn when the next request differs", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "slow" }], hold: 300 })
+    const ac = new AbortController()
+    const r1 = await f(url(), { ...req({ model: "adaptive", stream: true, messages: [{ role: "user", content: "first" }] }), signal: ac.signal })
+    const reader = r1.body!.getReader()
+    await reader.read()
+    ac.abort()
+    const before = (poolOf() as any).sessions.get("s1")
+    const r2 = await f(url(), req({ model: "adaptive", messages: [{ role: "user", content: "unrelated" }] }))
+    expect(r2.status).toBe(200)
+    await r2.text()
+    // A fresh devin process re-creates the trace file, so it holds only the new prompt.
+    expect((poolOf() as any).sessions.get("s1")).not.toBe(before)
+    const t = traceOf()
+    expect(t.prompts.length).toBe(1)
+    expect(JSON.stringify(t.prompts[0])).toContain("unrelated")
+    expect(JSON.stringify(t.prompts[0])).not.toContain("first")
+  })
+
+  it("continues in-session after a cancelled first turn when history matches", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "slow" }], hold: 300 })
+    const u1 = { role: "user", content: "first" }
+    const ac = new AbortController()
+    const r1 = await f(url(), { ...req({ model: "adaptive", stream: true, messages: [u1] }), signal: ac.signal })
+    const reader = r1.body!.getReader()
+    await reader.read()
+    ac.abort()
+    const r2 = await f(url(), req({ model: "adaptive", messages: [u1, { role: "assistant", content: "slow" }, { role: "user", content: "second" }] }))
+    expect(r2.status).toBe(200)
+    await r2.text()
+    const t = traceOf()
+    expect(t.prompts[1].sessionId).toBe(t.prompts[0].sessionId)
+    expect(t.prompts[1].prompt).toEqual([{ type: "text", text: "second" }])
+  })
+
   it("serializes concurrent requests on one key", async () => {
     const f = fetchWith({ steps: [{ type: "text", text: "ok" }], hold: 300 })
     const u1 = { role: "user", content: "one" }
