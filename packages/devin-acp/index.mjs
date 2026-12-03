@@ -19,7 +19,12 @@ import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
+import { McpBridge } from "./mcp-bridge.mjs"
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const PROXY_SCRIPT = join(__dirname, "mcp-stdio-proxy.cjs")
 
 const ID = "devin-acp"
 const CHAT = "@ai-sdk/openai-compatible"
@@ -307,12 +312,25 @@ function conversationKey(req) {
   return req?.headers?.get?.("x-magpie-session") || req?.metadata?.sessionId || null
 }
 
-async function sessionFor(key, model) {
+async function sessionFor(key, model, tools) {
   let s = key && sessions.get(key)
-  if (s && !s.acp.closed) return s
+  if (s && !s.acp.closed) {
+    s.bridge?.setTools(tools)
+    return s
+  }
   const cwd = await mkdtemp(join(tmpdir(), "devin-acp-session-"))
   const acp = await spawnAcp({ processModel: "daemon", model })
-  const res = await acp.request("session/new", { cwd, mcpServers: [] }, 30_000)
+
+  // the MCP bridge: a loopback-only server this plugin hosts, exposing the
+  // caller's own declared tools to Devin. Devin talks to it over ordinary
+  // stdio (via mcp-stdio-proxy.cjs, which just forwards to the bridge's
+  // TCP port) so from Devin's side it's an unremarkable local MCP server.
+  const bridge = new McpBridge()
+  const port = await bridge.start()
+  bridge.setTools(tools)
+  const mcpServers = tools?.length ? [{ name: "devin-acp-bridge", command: process.execPath, args: [PROXY_SCRIPT, String(port)], env: [] }] : []
+
+  const res = await acp.request("session/new", { cwd, mcpServers }, 30_000)
   // pin bypass mode so no tool call ever blocks on a permission prompt we
   // have no good way to surface to the caller in v0
   try {
@@ -322,7 +340,7 @@ async function sessionFor(key, model) {
   } catch {
     // not fatal: fall back to whatever mode session/new picked
   }
-  s = { acp, sessionId: res.sessionId, cwd, createdAt: Date.now() }
+  s = { acp, sessionId: res.sessionId, cwd, bridge, createdAt: Date.now(), pendingBridgeCalls: new Map() }
   if (key) sessions.set(key, s)
   return s
 }
@@ -371,10 +389,23 @@ const stopReasonMap = { end_turn: "end_turn", max_tokens: "max_tokens", cancelle
 // streamTurn runs one session/prompt call, translating ACP session/update
 // notifications into an Anthropic-shaped stream of SSE-style events pushed
 // to `emit`. Resolves with the final {stopReason, usage}.
-async function streamTurn(acp, sessionId, promptBlocks, emit) {
+async function streamTurn(acp, sessionId, promptBlocks, emit, bridge) {
   const toolOpen = new Map() // toolCallId -> index assigned for content_block ordering
   const toolOutput = new Map() // toolCallId -> latest non-empty output text seen across tool_call_update events
+  let lastUsage = null // the most recent usage_update seen, carried through if the turn stops early for a bridge call
   let blockIndex = 0
+  // when the bridge gets a tools/call from Devin, the real client must run
+  // it — stash the pending bridge call here and let the caller (fetch())
+  // decide to end the Anthropic turn early with stop_reason "tool_use"
+  // rather than waiting for session/prompt to resolve (which it won't,
+  // until the bridge call is resolved from a later HTTP request)
+  let pendingBridgeCall = null
+  const onBridgeCall = bridge
+    ? (call) => {
+        pendingBridgeCall = call
+      }
+    : null
+  if (bridge) bridge.onToolCall = onBridgeCall
   let textBlockOpen = false
   const openTextBlock = () => {
     if (textBlockOpen) return
@@ -433,7 +464,8 @@ async function streamTurn(acp, sessionId, promptBlocks, emit) {
         break
       }
       case "usage_update": {
-        emit({ type: "usage", usage: { input_tokens: u._meta?.["cognition.ai/inputTokens"] ?? 0, output_tokens: u._meta?.["cognition.ai/outputTokens"] ?? 0, cache_read_input_tokens: u._meta?.["cognition.ai/cachedReadTokens"] ?? 0, cache_creation_input_tokens: u._meta?.["cognition.ai/cachedWriteTokens"] ?? 0 } })
+        lastUsage = { inputTokens: u._meta?.["cognition.ai/inputTokens"] ?? 0, outputTokens: u._meta?.["cognition.ai/outputTokens"] ?? 0, cachedReadTokens: u._meta?.["cognition.ai/cachedReadTokens"] ?? 0, cachedWriteTokens: u._meta?.["cognition.ai/cachedWriteTokens"] ?? 0 }
+        emit({ type: "usage", usage: { input_tokens: lastUsage.inputTokens, output_tokens: lastUsage.outputTokens, cache_read_input_tokens: lastUsage.cachedReadTokens, cache_creation_input_tokens: lastUsage.cachedWriteTokens } })
         break
       }
       default:
@@ -441,11 +473,121 @@ async function streamTurn(acp, sessionId, promptBlocks, emit) {
     }
   })
 
+  const promptPromise = acp.request("session/prompt", { sessionId, prompt: promptBlocks }, QUIET)
   try {
-    const result = await acp.request("session/prompt", { sessionId, prompt: promptBlocks }, QUIET)
+    if (!bridge) {
+      const result = await promptPromise
+      closeTextBlock()
+      return result
+    }
+    // race the prompt's own completion against a bridge call arriving —
+    // a poll loop is simplest here since the bridge sets pendingBridgeCall
+    // synchronously from its own socket handler, not via a promise this
+    // function can await directly alongside promptPromise
+    let settled = false
+    promptPromise.then(() => (settled = true), () => (settled = true))
+    while (!settled && !pendingBridgeCall) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    if (pendingBridgeCall) {
+      closeTextBlock()
+      return { stopReason: "tool_use", usage: lastUsage, pendingBridgeCall, promptPromise }
+    }
+    const result = await promptPromise
     closeTextBlock()
     return result
   } finally {
+    if (bridge) bridge.onToolCall = null
+    off()
+  }
+}
+
+// toolUseEvent builds the tool_use content_block_start/stop pair for a
+// pending bridge call, so the caller sees it the same way a Devin-native
+// tool_call would have looked.
+function toolUseEvent(call) {
+  return { type: "content_block_start", content_block: { type: "tool_use", id: call.toolCallId, name: call.name, input: call.input } }
+}
+
+// continueTurn resumes watching an already-in-flight session/prompt after a
+// bridge call's result has just been fed back in. It reuses the same
+// notification translation as streamTurn but never sends a new prompt.
+async function continueTurn(s, promptPromise, emit) {
+  const toolOpen = new Map()
+  const toolOutput = new Map()
+  let blockIndex = 0
+  let textBlockOpen = false
+  const openTextBlock = () => {
+    if (textBlockOpen) return
+    textBlockOpen = true
+    emit({ type: "content_block_start", index: blockIndex, content_block: { type: "text", text: "" } })
+  }
+  const closeTextBlock = () => {
+    if (!textBlockOpen) return
+    textBlockOpen = false
+    emit({ type: "content_block_stop", index: blockIndex })
+    blockIndex++
+  }
+  let pendingBridgeCall = null
+  if (s.bridge) s.bridge.onToolCall = (call) => (pendingBridgeCall = call)
+
+  const off = s.acp.onNotification((obj) => {
+    if (obj.method !== "session/update" || obj.params?.sessionId !== s.sessionId) return
+    const u = obj.params.update
+    switch (u.sessionUpdate) {
+      case "agent_message_chunk": {
+        openTextBlock()
+        const text = u.content?.text ?? ""
+        if (text) emit({ type: "content_block_delta", index: blockIndex, delta: { type: "text_delta", text } })
+        break
+      }
+      case "tool_call": {
+        closeTextBlock()
+        const idx = blockIndex++
+        toolOpen.set(u.toolCallId, idx)
+        emit({ type: "content_block_start", index: idx, content_block: { type: "tool_use", id: u.toolCallId, name: u._meta?.["cognition.ai/inferenceToolName"] || u.kind || "tool", input: u.rawInput ?? {} } })
+        emit({ type: "content_block_stop", index: idx })
+        break
+      }
+      case "tool_call_update": {
+        const chunk = (u.content ?? [])
+          .map((c) => (c.content?.content?.type === "text" ? c.content.content.text : c.content?.type === "text" ? c.content.text : ""))
+          .filter(Boolean)
+          .join("\n")
+        if (chunk) toolOutput.set(u.toolCallId, chunk)
+        if (u.status !== "completed" && u.status !== "failed") break
+        const idx = toolOpen.get(u.toolCallId)
+        if (idx === undefined) break
+        const text = toolOutput.get(u.toolCallId) ?? ""
+        const resultIdx = blockIndex++
+        emit({ type: "content_block_start", index: resultIdx, content_block: { type: "tool_result", tool_use_id: u.toolCallId, content: text, is_error: u.status === "failed" } })
+        emit({ type: "content_block_stop", index: resultIdx })
+        break
+      }
+      case "usage_update": {
+        emit({ type: "usage", usage: { input_tokens: u._meta?.["cognition.ai/inputTokens"] ?? 0, output_tokens: u._meta?.["cognition.ai/outputTokens"] ?? 0, cache_read_input_tokens: u._meta?.["cognition.ai/cachedReadTokens"] ?? 0, cache_creation_input_tokens: u._meta?.["cognition.ai/cachedWriteTokens"] ?? 0 } })
+        break
+      }
+      default:
+        break
+    }
+  })
+
+  try {
+    let settled = false
+    promptPromise.then(() => (settled = true), () => (settled = true))
+    while (!settled && !pendingBridgeCall) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    if (pendingBridgeCall) {
+      closeTextBlock()
+      return { stopReason: "tool_use", usage: null, pendingBridgeCall, promptPromise }
+    }
+    const result = await promptPromise
+    closeTextBlock()
+    return result
+  } finally {
+    if (s.bridge) s.bridge.onToolCall = null
     off()
   }
 }
@@ -475,14 +617,48 @@ export async function DevinAcpPlugin() {
       const list = await listModels()
       return list.map(runtimeModel)
     },
-    async fetch(req, { model, messages, stream: wantStream } = {}) {
+    async fetch(req, { model, messages, tools, stream: wantStream } = {}) {
       const key = conversationKey(req) || randomUUID()
       const isNewConversationKey = !conversationKey(req)
       let s
       try {
-        s = await sessionFor(isNewConversationKey ? null : key, model)
+        s = await sessionFor(isNewConversationKey ? null : key, model, tools)
       } catch (e) {
         return failureResponse(502, `devin acp: couldn't start a session: ${e.message}`)
+      }
+
+      // a continuation request: the previous turn ended with stop_reason
+      // "tool_use" because Devin called a tool through our MCP bridge, and
+      // this request is the caller sending that tool's real result back —
+      // resolve the pending bridge call instead of starting a new prompt
+      const last = messages[messages.length - 1]
+      const toolResults = Array.isArray(last?.content) ? last.content.filter((p) => p.type === "tool_result") : []
+      if (toolResults.length && s.pendingBridgeCall) {
+        const call = s.pendingBridgeCall
+        s.pendingBridgeCall = null
+        const match = toolResults.find((r) => r.tool_use_id === call.toolCallId) ?? toolResults[0]
+        const text = Array.isArray(match.content) ? match.content.filter((p) => p.type === "text").map((p) => p.text).join("\n") : String(match.content ?? "")
+        s.bridge.resolve(call.bridgeCallId, text, !!match.is_error)
+
+        const events = []
+        let finalResult
+        try {
+          finalResult = await continueTurn(s, call.promptPromise, (e) => events.push(e))
+        } catch (e) {
+          forget(isNewConversationKey ? null : key, s)
+          return failureResponse(502, `devin acp: ${e.message}`)
+        }
+        if (finalResult?.stopReason === "tool_use" && finalResult.pendingBridgeCall) {
+          // the matching tool_use block is already in `events` — Devin's own
+          // tool_call notification put it there via the normal handler. Keep
+          // the live session/prompt promise attached to the call so the next
+          // continuation can keep listening on the same in-flight turn.
+          s.pendingBridgeCall = { ...finalResult.pendingBridgeCall, promptPromise: finalResult.promptPromise }
+          return buildAnthropicResponse(events, "tool_use", finalResult.usage ?? {}, wantStream)
+        }
+        const stopReason = stopReasonMap[finalResult?.stopReason] ?? "end_turn"
+        const usage = finalResult?.usage ?? {}
+        return buildAnthropicResponse(events, stopReason, usage, wantStream)
       }
 
       let promptBlocks = toAcpPrompt(messages)
@@ -496,10 +672,19 @@ export async function DevinAcpPlugin() {
       const events = []
       let finalResult
       try {
-        finalResult = await streamTurn(s.acp, s.sessionId, promptBlocks, (e) => events.push(e))
+        finalResult = await streamTurn(s.acp, s.sessionId, promptBlocks, (e) => events.push(e), s.bridge)
       } catch (e) {
         forget(isNewConversationKey ? null : key, s)
         return failureResponse(502, `devin acp: ${e.message}`)
+      }
+
+      if (finalResult?.stopReason === "tool_use" && finalResult.pendingBridgeCall) {
+        // the matching tool_use block is already in `events` — Devin's own
+        // tool_call notification put it there via the normal handler. Keep
+        // the live session/prompt promise attached to the call so a later
+        // continuation can keep listening on the same in-flight turn.
+        s.pendingBridgeCall = { ...finalResult.pendingBridgeCall, promptPromise: finalResult.promptPromise }
+        return buildAnthropicResponse(events, "tool_use", finalResult.usage ?? {}, wantStream)
       }
 
       const stopReason = stopReasonMap[finalResult?.stopReason] ?? "end_turn"
