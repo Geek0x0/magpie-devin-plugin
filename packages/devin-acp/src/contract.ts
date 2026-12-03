@@ -65,7 +65,9 @@ export type Model = {
 type Settings = Required<PluginOptions>
 
 const OPTIONS: Array<{ key: string; field: keyof Settings; label: string }> = [
-  { key: "bypass", field: "bypass", label: "Bypass permissions" },
+  // Selects Devin's session mode only (on: bypass, off: accept-edits).
+  // Permission requests are auto-approved either way.
+  { key: "bypass", field: "bypass", label: "Bypass session mode (permissions always auto-approved)" },
   { key: "thinking", field: "thinking", label: "Show thinking" },
   { key: "internal-tools", field: "internalTools", label: "Show internal tools" },
   { key: "sandbox", field: "sandbox", label: "Sandbox exec" },

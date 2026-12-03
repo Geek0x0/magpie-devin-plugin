@@ -13,8 +13,8 @@
 ## 运行方式
 
 - 只支持 in-process（`--process-model in-process`），不使用 daemon，也不使用 `session/load`。
-- 默认开启 `--sandbox`。沙箱启动失败时插件返回 503（依据 devin 返回的错误信息识别），不会自动改为无沙箱重试。
-- 状态目录：`$XDG_CACHE_HOME/magpie/devin-acp`（缺省 `~/.cache/magpie/devin-acp`），绝不写入项目目录。
+- 默认开启 `--sandbox`。沙箱启动失败时插件返回 503 `api_error`，并提示安装 bubblewrap 或关闭 `sandbox`（依据 devin 返回的错误信息识别），不会自动改为无沙箱重试。
+- 状态目录：`$XDG_CACHE_HOME/magpie/devin-acp`（缺省 `~/.cache/magpie/devin-acp`），绝不写入项目目录。`ws/` 下超过 24 小时的残留会话工作目录会在首个会话启动时清理。
 
 ## 选项
 
@@ -22,7 +22,7 @@
 
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
-| `bypass` | `true` | 自动批准 Devin 的权限请求 |
+| `bypass` | `true` | 选择 Devin 的会话模式：开启为 `bypass`，关闭为 `accept-edits`。它不控制审批：插件始终自动批准权限请求（选第一个 allow 选项），关闭此项也不会停止自动批准 |
 | `thinking` | `true` | 输出 thinking 内容 |
 | `internal-tools` | `true` | 在 thinking 中显示 Devin 内部工具（exec/read/write） |
 | `sandbox` | `true` | 使用 `--sandbox` 启动 Devin |

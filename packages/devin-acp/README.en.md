@@ -13,8 +13,8 @@ Use the local Devin CLI through ACP (Agent Client Protocol). The plugin runs the
 ## How it runs
 
 - In-process only (`--process-model in-process`). No daemon, no `session/load`.
-- `--sandbox` is on by default. If the sandbox fails to start the plugin returns 503 (detected from the error text `devin` returns); it does not automatically retry without the sandbox.
-- State lives in `$XDG_CACHE_HOME/magpie/devin-acp` (default `~/.cache/magpie/devin-acp`), never in the project directory.
+- `--sandbox` is on by default. If the sandbox fails to start the plugin returns 503 `api_error` with a hint to install bubblewrap or disable `sandbox` (detected from the error text `devin` returns); it does not automatically retry without the sandbox.
+- State lives in `$XDG_CACHE_HOME/magpie/devin-acp` (default `~/.cache/magpie/devin-acp`), never in the project directory. Leftover per-session workspaces under `ws/` older than 24 hours are removed when the first session starts.
 
 ## Options
 
@@ -22,7 +22,7 @@ Keys are lowercase.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `bypass` | `true` | Auto-approve Devin permission requests |
+| `bypass` | `true` | Selects Devin's session mode: `bypass` when on, `accept-edits` when off. It does not control approval: the plugin always auto-approves permission requests (picking the first allow option), so turning it off does not stop auto-approval |
 | `thinking` | `true` | Emit thinking content |
 | `internal-tools` | `true` | Show Devin's internal tools (exec/read/write) in thinking |
 | `sandbox` | `true` | Launch Devin with `--sandbox` |
