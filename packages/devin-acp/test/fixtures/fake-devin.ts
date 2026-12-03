@@ -1,0 +1,401 @@
+#!/usr/bin/env bun
+/**
+ * Scriptable test double for `devin acp`.
+ *
+ * Reads a JSON `Scenario` from `DEVIN_ACP_SCENARIO`, speaks newline-delimited
+ * JSON-RPC 2.0 over stdio (no `Content-Length` framing), and appends one
+ * trace event per occurrence to the file named by `DEVIN_ACP_TRACE` --
+ * open/append/write/close per event, never buffered in memory until exit, so
+ * a concurrently running test process can poll the trace file while this
+ * fixture is still alive.
+ *
+ * Not a module used in-process: tests spawn the `test/fixtures/fake-devin`
+ * shell wrapper, which execs this file with `bun`.
+ */
+import { appendFileSync, closeSync, openSync, writeSync } from "node:fs";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+
+type Step =
+  | { type: "text"; text: string }
+  | { type: "thought"; text: string }
+  | { type: "toolCall"; name: string; input: unknown }
+  | { type: "cancel" };
+
+type AcpStopReason = "end_turn" | "max_tokens" | "cancelled" | "refusal";
+
+type Scenario = {
+  models?: string[];
+  images?: string[];
+  steps: Step[];
+  stopReason?: AcpStopReason;
+  hold?: number;
+};
+
+type McpServerSpec = { name: string; command: string; args: string[] } & Record<string, unknown>;
+
+const TRACE_PATH = process.env.DEVIN_ACP_TRACE;
+if (!TRACE_PATH) {
+  process.stderr.write("fake-devin: DEVIN_ACP_TRACE is required\n");
+  process.exit(1);
+}
+
+const SCENARIO_RAW = process.env.DEVIN_ACP_SCENARIO;
+if (!SCENARIO_RAW) {
+  process.stderr.write("fake-devin: DEVIN_ACP_SCENARIO is required\n");
+  process.exit(1);
+}
+
+let scenario: Scenario;
+try {
+  scenario = JSON.parse(SCENARIO_RAW) as Scenario;
+} catch (err) {
+  process.stderr.write(`fake-devin: invalid DEVIN_ACP_SCENARIO JSON: ${String(err)}\n`);
+  process.exit(1);
+}
+
+// ---- trace: append-and-flush per event, never buffered in memory ----
+
+type Trace = {
+  argv: string[];
+  notifications: Array<{ method: string; params: unknown }>;
+  toolCalls: Array<{ name: string; input: unknown }>;
+  cancels: Array<{ sessionId: string }>;
+  configOptions: unknown[];
+  prompts: unknown[];
+};
+
+function emptyTrace(): Trace {
+  return { argv: process.argv.slice(2), notifications: [], toolCalls: [], cancels: [], configOptions: [], prompts: [] };
+}
+
+// Initialize the trace file synchronously before anything else runs, so a
+// racing reader never sees a missing/empty file as a parse error.
+{
+  const fd = openSync(TRACE_PATH, "w");
+  writeSync(fd, JSON.stringify(emptyTrace()));
+  closeSync(fd);
+}
+
+function readTrace(): Trace {
+  try {
+    const fd = openSync(TRACE_PATH, "r");
+    const chunks: Buffer[] = [];
+    const buf = Buffer.alloc(65536);
+    for (;;) {
+      const n = require("node:fs").readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    closeSync(fd);
+    const text = Buffer.concat(chunks).toString("utf8");
+    return text.trim().length > 0 ? (JSON.parse(text) as Trace) : emptyTrace();
+  } catch {
+    return emptyTrace();
+  }
+}
+
+function writeTraceEvent(mutate: (t: Trace) => void): void {
+  const t = readTrace();
+  mutate(t);
+  const fd = openSync(TRACE_PATH, "w");
+  try {
+    writeSync(fd, JSON.stringify(t));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// ---- stdio JSON-RPC ----
+
+function write(message: unknown): void {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+function reply(id: unknown, result: unknown): void {
+  write({ jsonrpc: "2.0", id, result: result ?? null });
+}
+
+function replyError(id: unknown, code: number, message: string, data?: unknown): void {
+  write({ jsonrpc: "2.0", id, error: { code, message, data } });
+}
+
+function notify(method: string, params: unknown): void {
+  write({ jsonrpc: "2.0", method, params });
+  writeTraceEvent((t) => t.notifications.push({ method, params }));
+}
+
+// ---- session state ----
+
+type Session = { sessionId: string; cwd: string; mcpServers: McpServerSpec[]; cancelled: boolean };
+const sessions = new Map<string, Session>();
+let nextSessionId = 1;
+
+const modelOptions = scenario.models && scenario.models.length > 0 ? scenario.models : ["adaptive"];
+
+function buildConfigOptions(currentModel: string): unknown[] {
+  return [
+    {
+      id: "mode",
+      category: "mode",
+      name: "Mode",
+      type: "select",
+      currentValue: "accept-edits",
+      options: [
+        { value: "accept-edits", name: "Code" },
+        { value: "smart", name: "Smart" },
+      ],
+    },
+    {
+      id: "model",
+      category: "model",
+      name: "Model",
+      type: "select",
+      currentValue: currentModel,
+      options: modelOptions.map((value) => ({ value, name: value })),
+    },
+    {
+      id: "thought_level",
+      category: "thought_level",
+      name: "Thought Level",
+      type: "select",
+      currentValue: "medium",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+}
+
+// ---- MCP client (speaks to the mcpServers[0]-spawned child over stdio) ----
+
+type McpClient = {
+  call(name: string, args: unknown): Promise<{ text: string; isError: boolean }>;
+  close(): void;
+};
+
+function spawnMcpClient(spec: McpServerSpec): McpClient {
+  const child: ChildProcessWithoutNullStreams = spawn(spec.command, spec.args, { stdio: ["pipe", "pipe", "pipe"] });
+  let buf = "";
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    buf += chunk;
+    let idx = buf.indexOf("\n");
+    while (idx !== -1) {
+      const line = buf.slice(0, idx).replace(/\r$/, "");
+      buf = buf.slice(idx + 1);
+      if (line.trim().length > 0) {
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id !== undefined && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!;
+            pending.delete(msg.id);
+            if (msg.error) p.reject(new Error(String(msg.error.message ?? "mcp error")));
+            else p.resolve(msg.result);
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+      idx = buf.indexOf("\n");
+    }
+  });
+  child.on("exit", () => {
+    for (const p of pending.values()) p.reject(new Error("mcp child exited"));
+    pending.clear();
+  });
+  child.stderr.on("data", () => {});
+
+  function send(method: string, params: unknown): Promise<any> {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+
+  return {
+    async call(name, args) {
+      await send("initialize", { protocolVersion: "2024-11-05" });
+      await send("tools/list", {});
+      const result = await send("tools/call", { name, arguments: args });
+      const text = result?.content?.[0]?.text ?? "";
+      return { text, isError: Boolean(result?.isError) };
+    },
+    close() {
+      try {
+        child.kill();
+      } catch {
+        // already gone
+      }
+    },
+  };
+}
+
+// ---- request handlers ----
+
+async function handlePrompt(id: unknown, params: any): Promise<void> {
+  const sessionId = String(params?.sessionId ?? "");
+  const session = sessions.get(sessionId);
+  writeTraceEvent((t) => t.prompts.push(params));
+
+  let mcpClient: McpClient | null = null;
+  const getMcpClient = (): McpClient | null => {
+    if (mcpClient) return mcpClient;
+    const spec = session?.mcpServers?.[0];
+    if (!spec) return null;
+    mcpClient = spawnMcpClient(spec);
+    return mcpClient;
+  };
+
+  try {
+    for (const step of scenario.steps) {
+      if (session?.cancelled) break;
+      if (step.type === "text") {
+        notify("session/update", {
+          sessionId,
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: step.text },
+        });
+      } else if (step.type === "thought") {
+        notify("session/update", {
+          sessionId,
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: step.text },
+        });
+      } else if (step.type === "toolCall") {
+        const toolCallId = `tool-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        writeTraceEvent((t) => t.toolCalls.push({ name: step.name, input: step.input }));
+        notify("session/update", {
+          sessionId,
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: step.name,
+          kind: "other",
+          rawInput: step.input,
+        });
+        const client = getMcpClient();
+        let contentText = "";
+        if (client) {
+          const result = await client.call(step.name, step.input);
+          contentText = result.text;
+        }
+        notify("session/update", {
+          sessionId,
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          content: [{ type: "content", content: { type: "text", text: contentText } }],
+        });
+      } else if (step.type === "cancel") {
+        if (session) session.cancelled = true;
+        break;
+      }
+    }
+
+    if (scenario.hold && scenario.hold > 0) {
+      await new Promise((resolve) => setTimeout(resolve, scenario.hold));
+    }
+
+    const stopReason: AcpStopReason = session?.cancelled ? "cancelled" : scenario.stopReason ?? "end_turn";
+    reply(id, { stopReason });
+  } finally {
+    mcpClient?.close();
+  }
+}
+
+async function handleLine(line: string): Promise<void> {
+  if (line.trim().length === 0) return;
+  let message: any;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (typeof message !== "object" || message === null) return;
+
+  const hasId = message.id !== undefined && message.id !== null;
+  const method = message.method;
+
+  if (!hasId) {
+    // notification from the client
+    if (method === "session/cancel") {
+      const sessionId = String(message.params?.sessionId ?? "");
+      const session = sessions.get(sessionId);
+      if (session) session.cancelled = true;
+      writeTraceEvent((t) => t.cancels.push({ sessionId }));
+    }
+    return;
+  }
+
+  if (method === "initialize") {
+    reply(message.id, {
+      protocolVersion: message.params?.protocolVersion ?? 1,
+      agentCapabilities: { loadSession: true },
+      agentInfo: { name: "fake-devin", version: "0.0.0" },
+    });
+    return;
+  }
+
+  if (method === "session/new") {
+    const sessionId = `session-${nextSessionId++}`;
+    const mcpServers = Array.isArray(message.params?.mcpServers) ? message.params.mcpServers : [];
+    sessions.set(sessionId, { sessionId, cwd: String(message.params?.cwd ?? ""), mcpServers, cancelled: false });
+    const configOptions = buildConfigOptions(modelOptions[0]);
+    writeTraceEvent((t) => t.configOptions.push(configOptions));
+    reply(message.id, {
+      sessionId,
+      modes: {
+        currentModeId: "accept-edits",
+        availableModes: [
+          { id: "accept-edits", name: "Code" },
+          { id: "smart", name: "Smart" },
+        ],
+      },
+      configOptions,
+      _meta: { "cognition.ai/supportsImages": Boolean(scenario.images && scenario.images.length > 0) },
+    });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    const value = message.params?.value;
+    if (message.params?.id === "model" && !modelOptions.includes(value)) {
+      replyError(message.id, -32602, `unknown model: ${String(value)}`);
+      return;
+    }
+    const configOptions = buildConfigOptions(message.params?.id === "model" ? value : modelOptions[0]);
+    writeTraceEvent((t) => t.configOptions.push(configOptions));
+    reply(message.id, { configOptions });
+    return;
+  }
+
+  if (method === "session/prompt") {
+    await handlePrompt(message.id, message.params);
+    return;
+  }
+
+  replyError(message.id, -32601, `method not found: ${method}`);
+}
+
+// ---- stdin line reader ----
+
+let stdinBuf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  stdinBuf += chunk;
+  let idx = stdinBuf.indexOf("\n");
+  while (idx !== -1) {
+    const line = stdinBuf.slice(0, idx).replace(/\r$/, "");
+    stdinBuf = stdinBuf.slice(idx + 1);
+    void handleLine(line);
+    idx = stdinBuf.indexOf("\n");
+  }
+});
+process.stdin.on("end", () => {
+  process.exit(0);
+});
