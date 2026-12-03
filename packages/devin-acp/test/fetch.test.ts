@@ -4,6 +4,9 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it } from "vitest"
 import { buildFetch } from "../src/dispatch.ts"
+import { AcpRpcError } from "../src/acp/rpc.ts"
+import { CliMissingError, CliTimeoutError } from "../src/cli.ts"
+import { classify } from "../src/errors.ts"
 import { Pool } from "../src/pool.ts"
 import type { AcpStopReason } from "../src/types.ts"
 
@@ -21,7 +24,7 @@ function fetchWith(o: FetchOpts = {}) {
   tracePath = join(stateDir, "trace.json")
   process.env.DEVIN_ACP_TRACE = tracePath
   process.env.DEVIN_ACP_SCENARIO = JSON.stringify({
-    models: ["adaptive"],
+    models: o.model ? ["adaptive", o.model] : ["adaptive"],
     steps: o.steps ?? [{ type: "text", text: "ok" }],
     hold: o.hold,
     stopReason: o.stopReason,
@@ -44,7 +47,7 @@ function fetchWith(o: FetchOpts = {}) {
 }
 
 const poolOf = () => current!
-const traceOf = () => JSON.parse(readFileSync(tracePath, "utf8")) as { prompts: unknown[] }
+const traceOf = () => JSON.parse(readFileSync(tracePath, "utf8")) as { prompts: any[]; cancels: any[] }
 const url = () => "http://127.0.0.1:0/devin-acp/v1/messages"
 const req = (body: unknown): RequestInit => ({
   method: "POST",
@@ -64,7 +67,7 @@ describe("fetch", () => {
     expect(poolOf().live).toBe(0)
   })
   it("returns 400 for a model the session does not offer", async () => {
-    const r = await fetchWith({ model: "not-there" })(url(), req({ model: "not-there", messages: [{ role: "user", content: "hi" }] }))
+    const r = await fetchWith({ model: "other" })(url(), req({ model: "not-there", messages: [{ role: "user", content: "hi" }] }))
     expect(r.status).toBe(400)
   })
   it("returns 503 when the devin binary is missing", async () => {
@@ -141,5 +144,95 @@ describe("fetch", () => {
     expect(r.status).toBe(200)
     expect(JSON.stringify(await r.json())).toContain("done")
     expect(traceOf().prompts.length).toBe(1)
+  })
+
+  it("resumes a second tool round on the same turn", async () => {
+    const f = fetchWith({
+      steps: [
+        { type: "toolCall", name: "read_file", input: { path: "a" } },
+        { type: "toolCall", name: "read_file", input: { path: "b" } },
+        { type: "text", text: "done" },
+      ],
+    })
+    const tools = [{ name: "read_file", description: "", input_schema: { type: "object" } }]
+    const q = { role: "user", content: "hi" }
+    const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+    const a = r1.content.find((c: any) => c.type === "tool_use")
+    expect(poolOf().parkedCount()).toBe(1)
+    const m2 = [q, { role: "assistant", content: [a] }, { role: "user", content: [{ type: "tool_result", tool_use_id: a.id, content: "A" }] }]
+    const r2 = await (await f(url(), req({ model: "adaptive", tools, messages: m2 }))).json()
+    const b = r2.content.find((c: any) => c.type === "tool_use")
+    expect(b).toBeTruthy()
+    expect(b.id).not.toBe(a.id)
+    expect(poolOf().parkedCount()).toBe(1)
+    const m3 = [...m2, { role: "assistant", content: [b] }, { role: "user", content: [{ type: "tool_result", tool_use_id: b.id, content: "B" }] }]
+    const r3 = await (await f(url(), req({ model: "adaptive", tools, messages: m3 }))).json()
+    expect(JSON.stringify(r3)).toContain("done")
+    expect(poolOf().parkedCount()).toBe(0)
+    const t = traceOf()
+    expect(t.prompts.length).toBe(1)
+    expect(JSON.stringify(t.prompts)).not.toContain("[tool_result]")
+  })
+
+  it("cancels a parked turn on a new user message and keeps the process", async () => {
+    const f = fetchWith({ steps: [{ type: "toolCall", name: "read_file", input: {} }] })
+    const tools = [{ name: "read_file", description: "", input_schema: { type: "object" } }]
+    const q = { role: "user", content: "hi" }
+    const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+    const a = r1.content.find((c: any) => c.type === "tool_use")
+    expect(poolOf().parkedCount()).toBe(1)
+    const r2 = await f(
+      url(),
+      req({ model: "adaptive", tools, messages: [q, { role: "assistant", content: [a] }, { role: "user", content: "never mind, say hi" }] }),
+    )
+    expect(r2.status).toBe(200)
+    const t = traceOf()
+    expect(t.cancels.length).toBeGreaterThan(0)
+    expect(t.prompts.length).toBe(2)
+    expect(t.prompts[1].sessionId).toBe(t.prompts[0].sessionId)
+    expect(JSON.stringify(t.prompts[1])).toContain("never mind")
+    expect(JSON.stringify(t.prompts[1])).not.toContain("[tool_result]")
+  })
+
+  it("does not replay when a content-derived key sees different history", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "ok" }] })
+    const h = { method: "POST", headers: { "content-type": "application/json" } }
+    const turns = (second: string, third: string) => [
+      { role: "user", content: "AAA" },
+      { role: "assistant", content: "x" },
+      { role: "user", content: second },
+      ...(third ? [{ role: "assistant", content: "y" }, { role: "user", content: third }] : []),
+    ]
+    await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", messages: turns("BBB-old", "") }) })
+    const r = await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", messages: turns("CCC-new", "DDD-last") }) })
+    expect(r.status).toBe(200)
+    const prompts = JSON.stringify(traceOf().prompts)
+    expect(prompts).toContain("DDD-last")
+    expect(prompts).not.toContain("BBB-old")
+    expect(prompts).not.toContain("CCC-new")
+  })
+
+  it("serializes concurrent requests on one key", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "ok" }], hold: 300 })
+    const u1 = { role: "user", content: "one" }
+    const t0 = Date.now()
+    const [a, b] = await Promise.all([
+      f(url(), req({ model: "adaptive", messages: [u1] })),
+      f(url(), req({ model: "adaptive", messages: [u1, { role: "assistant", content: "ok" }, { role: "user", content: "two" }] })),
+    ])
+    expect(a.status).toBe(200)
+    expect(b.status).toBe(200)
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(550)
+    expect(traceOf().prompts.length).toBe(2)
+  })
+})
+
+describe("classify", () => {
+  it("maps errors to statuses", () => {
+    expect(classify(new AcpRpcError("ACP child exited", -32001, undefined, true))).toMatchObject({ status: 503, type: "overloaded_error" })
+    expect(classify(new CliMissingError("devin")).status).toBe(503)
+    expect(classify(new CliTimeoutError(["x"], 1)).status).toBe(503)
+    expect(classify(new AcpRpcError("bad", -32602)).status).toBe(400)
+    expect(classify(new Error("boom")).status).toBe(500)
   })
 })

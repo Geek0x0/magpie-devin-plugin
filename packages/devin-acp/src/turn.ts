@@ -258,7 +258,7 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
     // request down the replay path instead of trusting the half-finished
     // in-session tool history (design §7.6).
     void session.client.cancel(session.sessionId).catch(() => {});
-    (session as unknown as Record<string, unknown>).needsReplay = true;
+    session.needsReplay = true;
     unpark();
   }
 

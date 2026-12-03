@@ -35,6 +35,7 @@ export type Session = {
   bridge: McpBridge;
   lastUsedAt: number;
   parkedAt: number | null;
+  needsReplay?: boolean;
 };
 
 export type AcquireOpts = {
