@@ -184,6 +184,10 @@ describe("turn state machine", () => {
     expect(t.resolveToolResult([...t.pending.keys()][0], "ok", false)).toBe(true);
     await waitFor(() => ev.texts.includes("after-tool"));
     expect(ev.toolUses).toHaveLength(1);
+    // Exactly one end per segment: "end_turn" at park time, then the prompt's
+    // final stop reason on resume — no duplicate end for either segment.
+    await waitFor(() => ev.ends.length === 2);
+    expect(ev.ends).toEqual(["end_turn", "end_turn"]);
   });
 
   it("does not time out a parked turn", async () => {
@@ -223,6 +227,40 @@ describe("turn state machine", () => {
     await t.done;
     ac.abort();
     await waitFor(() => trace().cancels.length === 1);
+    expect(t.parked).toBe(false);
+    expect(t.pending.size).toBe(0);
+  });
+
+  it("reports usage updates as cumulative deltas since turn start", async () => {
+    const events = recorder();
+    const t = await startWith(
+      [
+        { type: "usage", input: 1000, output: 0, used: 1000, size: 200000 },
+        { type: "usage", input: 1300, output: 50, used: 1350, size: 200000 },
+        { type: "text", text: "done" },
+      ],
+      events,
+    );
+    await t.done;
+    await waitFor(() => events.ends.length === 1);
+    expect(events.usages).toEqual([
+      {
+        inputTokens: 1000,
+        outputTokens: 0,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        used: 1000,
+        size: 200000,
+      },
+      {
+        inputTokens: 1300,
+        outputTokens: 50,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        used: 1350,
+        size: 200000,
+      },
+    ]);
   });
 
   it("returns false for an unknown tool id", async () => {

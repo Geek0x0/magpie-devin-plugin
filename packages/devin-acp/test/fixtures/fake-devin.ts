@@ -19,6 +19,15 @@ type Step =
   | { type: "text"; text: string }
   | { type: "thought"; text: string }
   | { type: "toolCall"; name: string; input: unknown }
+  | {
+      type: "usage";
+      used?: number;
+      size?: number;
+      input?: number;
+      output?: number;
+      cachedRead?: number;
+      cachedWrite?: number;
+    }
   | { type: "cancel" };
 
 type AcpStopReason = "end_turn" | "max_tokens" | "cancelled" | "refusal";
@@ -309,6 +318,21 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
           toolCallId,
           status: "completed",
           content: [{ type: "content", content: { type: "text", text: contentText } }],
+        });
+      } else if (step.type === "usage") {
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "usage_update",
+            used: step.used ?? 0,
+            size: step.size ?? 200000,
+            _meta: {
+              "cognition.ai/inputTokens": step.input ?? 0,
+              "cognition.ai/outputTokens": step.output ?? 0,
+              "cognition.ai/cachedReadTokens": step.cachedRead ?? 0,
+              "cognition.ai/cachedWriteTokens": step.cachedWrite ?? 0,
+            },
+          },
         });
       } else if (step.type === "cancel") {
         if (session) session.cancelled = true;

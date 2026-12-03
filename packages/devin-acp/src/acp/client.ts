@@ -26,13 +26,15 @@ const DEFAULT_SESSION_MODE: SessionMode = "accept-edits";
 
 /**
  * `session/update` variants this provider consumes. Devin also emits
- * `session_info_update`, `usage_update`, `config_option_update`,
- * `current_mode_update`, and `available_commands_update`; those carry no
- * stream content and are dropped here.
+ * `session_info_update`, `config_option_update`, `current_mode_update`, and
+ * `available_commands_update`; those carry no stream content and are dropped
+ * here. `usage_update` is consumed so turn listeners can compute per-update
+ * deltas from its cumulative counters.
  */
 const CONSUMED_UPDATES = new Set([
   "agent_message_chunk",
   "agent_thought_chunk",
+  "usage_update",
   "tool_call",
   "tool_call_update",
   "plan",

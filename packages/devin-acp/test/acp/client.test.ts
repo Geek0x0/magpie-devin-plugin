@@ -208,7 +208,10 @@ describe("AcpClient.prompt", () => {
     const seen: AcpUpdate[] = [];
     await client.prompt("sess-42", [], { onUpdate: (update) => seen.push(update) });
 
-    expect(seen.map((update) => update.sessionUpdate)).toEqual(["agent_message_chunk"]);
+    // usage_update is consumed: turn.ts computes per-update usage deltas from
+    // its cumulative counters. session_info/config_option/current_mode/
+    // available_commands updates remain dropped.
+    expect(seen.map((update) => update.sessionUpdate)).toEqual(["usage_update", "agent_message_chunk"]);
   });
 
   it("routes updates to the listener of the matching session", async () => {

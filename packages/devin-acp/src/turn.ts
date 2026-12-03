@@ -246,6 +246,10 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
 
   function onToolTimeout(id: string): void {
     toolTimers.delete(id);
+    // The prompt may have resolved/rejected between the timer arming and
+    // firing; sending a cancel and marking replay for an already-settled turn
+    // would cancel a live successor turn and corrupt the session state.
+    if (settled) return;
     if (!pending.has(id)) return;
     pending.delete(id);
     batchIds.delete(id);
@@ -301,6 +305,11 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
 
   function onUsageUpdate(update: Record<string, unknown>): void {
     const c = countersOf(update);
+    // Each update's counters are session-cumulative; the emitted value is the
+    // delta since turn start, so the latest event carries the turn total —
+    // the encoder keeps the last usage event as the message's usage. The
+    // turn-start baseline itself carries the prior turn's last cumulative
+    // values via `__usageBaseline`.
     lastUsage = c;
     sawUsageUpdate = true;
     try {
