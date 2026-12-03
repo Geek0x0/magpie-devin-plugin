@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { BridgeCall } from "../src/bridge.ts";
 import { Pool, type PoolConfig, spawnDevin } from "../src/pool.ts";
 import type { SessionMode } from "../src/types.ts";
+import { buildUsage, recordUsage } from "../src/usage.ts";
 
 // ---- helpers ----
 
@@ -107,6 +108,37 @@ describe("Pool", () => {
     expect(newPid).not.toBe(oldPid);
     expect(b.client.alive).toBe(true);
     expect(pool.live).toBe(1);
+    expect(existsSync(a.cwd)).toBe(false);
+    const refused = await new Promise<boolean>((resolve) => {
+      const sock = net.connect(a.bridge.port, "127.0.0.1");
+      sock.once("connect", () => {
+        sock.destroy();
+        resolve(false);
+      });
+      sock.once("error", () => resolve(true));
+    });
+    expect(refused).toBe(true);
+  });
+
+  it("forgets the usage entry when replacing a dead session", async () => {
+    const a = await pool.acquire("usage-dead", opts());
+    recordUsage("usage-dead", { used: 5, size: 10 });
+    process.kill((a.client as any).rpc.child.pid, "SIGKILL");
+    await waitFor(() => !a.client.alive);
+    await pool.acquire("usage-dead", opts());
+    const u = await buildUsage({ readAuthStatus: async () => ({ signedIn: true }) as any });
+    expect(u.windows).toEqual([]);
+  });
+
+  it("evict with a stale expected session is a no-op", async () => {
+    const a = await pool.acquire("stale", opts());
+    const other = { ...a } as typeof a;
+    await pool.evict("stale", other);
+    expect(pool.live).toBe(1);
+    expect(a.client.alive).toBe(true);
+    expect(await pool.has("stale")).toBe(true);
+    await pool.evict("stale", a);
+    expect(pool.live).toBe(0);
   });
 
   it("evicts LRU beyond maxLive", async () => {

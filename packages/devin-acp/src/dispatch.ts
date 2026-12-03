@@ -178,7 +178,7 @@ export function buildFetch(deps: {
       }
       const finishResponse = async (): Promise<Started> => {
         if (!stream) await segment
-        if (failure instanceof AcpRpcError && failure.transport) void pool.evict(key)
+        if (failure instanceof AcpRpcError && failure.transport) void pool.evict(key, session)
         const response =
           !stream && failure !== undefined
             ? (() => {

@@ -1,3 +1,4 @@
+// local addition: alive getter
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 
 /**
@@ -95,6 +96,7 @@ export class AcpRpc {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
+  /** Bounded window: a SIGKILL is only visible once node reports the exit; a request in that gap still fails once. */
   get alive(): boolean {
     const child = this.child;
     return (

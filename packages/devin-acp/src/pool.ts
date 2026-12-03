@@ -6,6 +6,7 @@ import { AcpClient } from "./acp/client.ts";
 import { AcpRpc } from "./acp/rpc.ts";
 import { McpBridge, toolHashOf, type BridgeCall, type BridgeTool } from "./bridge.ts";
 import type { PermissionOutcome, SessionMode } from "./types.ts";
+import { forgetUsage } from "./usage.ts";
 
 /** Locked constants: pool sizing, idle TTL, and the sweep cadence. */
 export const IDLE_MS = 600_000;
@@ -157,7 +158,8 @@ export class Pool {
         this.touch(existing);
         return existing;
       }
-      await this.evict(key);
+      await this.evict(key, existing);
+      forgetUsage(key);
     }
 
     const wsDir = join(this.cfg.stateDir, "ws");
@@ -220,9 +222,10 @@ export class Pool {
    * here), then the whole detached process group, then the workspace cwd.
    * Never throws — teardown continues past individual failures.
    */
-  async evict(key: string): Promise<void> {
+  async evict(key: string, expected?: Session): Promise<void> {
     const session = this.sessions.get(key);
     if (!session) return;
+    if (expected && session !== expected) return;
     this.sessions.delete(key);
 
 await session.bridge.stop().catch(() => {});

@@ -1,3 +1,4 @@
+// local addition: alive getter
 import { AcpRpcError, type AcpRpc } from "./rpc.ts";
 import type {
   AcpStopReason,
