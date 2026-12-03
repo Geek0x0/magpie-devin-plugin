@@ -60,6 +60,19 @@ describe("anthropic encoder", () => {
     const delta = rawEvents(await response().text()).find((e) => e.type === "message_delta");
     expect(delta.usage).toEqual({ input_tokens: 70, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 0 });
   });
+  it("survives a cancelled body and reports the cancel", async () => {
+    let cancelled = 0;
+    const { events, response } = createStreamEncoder({
+      model: "m", thinking: false, internalTools: true, stream: true, onCancel: () => cancelled++,
+    });
+    const reader = response().body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(cancelled).toBe(1);
+    expect(() => events.text("late")).not.toThrow();
+    expect(() => events.end("end_turn")).not.toThrow();
+    expect(() => events.error(new Error("x"))).not.toThrow();
+  });
   it("parses tool_result blocks", () => {
     expect(toolResultsOf([{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "x", is_error: true }] }])).toEqual([
       { id: "t1", text: "x", isError: true },

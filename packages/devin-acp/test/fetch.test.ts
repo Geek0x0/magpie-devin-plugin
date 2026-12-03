@@ -87,6 +87,18 @@ describe("fetch", () => {
     expect(Date.now() - t0).toBeLessThan(450)
     await reader.cancel()
   })
+  it("recovers after the client cancels the SSE body mid-turn", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "hello" }], hold: 300 })
+    const u1 = { role: "user", content: "one" }
+    const r = await f(url(), req({ model: "adaptive", stream: true, messages: [u1] }))
+    const reader = r.body!.getReader()
+    await reader.read()
+    await reader.cancel()
+    const r2 = await f(url(), req({ model: "adaptive", messages: [u1, { role: "assistant", content: "hello" }, { role: "user", content: "two" }] }))
+    expect(r2.status).toBe(200)
+    expect(JSON.stringify(await r2.json())).toContain("hello")
+    expect(traceOf().cancels.length).toBeGreaterThan(0)
+  }, 4000)
   it("returns tool_use and keeps the turn parked", async () => {
     const r = await fetchWith({ steps: [{ type: "toolCall", name: "read_file", input: { path: "a" } }] })(
       url(),

@@ -145,11 +145,17 @@ export function buildFetch(deps: {
       })
 
     function sink(session: Session) {
+      let owner: Turn | undefined
+      let bodyCancelled = false
       const encoder = createStreamEncoder({
         model: parsed.model,
         stream,
         thinking: options.thinking !== false && parsed.thinking?.type !== "disabled",
         internalTools: options.internalTools !== false,
+        onCancel: () => {
+          bodyCancelled = true
+          owner?.cancel()
+        },
       })
       let failure: unknown
       let finish!: () => void
@@ -162,19 +168,30 @@ export function buildFetch(deps: {
           session.lastUsedAt = Date.now()
         },
         end(r) {
-          encoder.events.end(r)
-          if (r !== "cancelled") {
-            session.historyHash = historyHashOf(parsed.messages, system)
-            session.toolHash = toolHash
+          try {
+            if (r !== "cancelled") {
+              session.historyHash = historyHashOf(parsed.messages, system)
+              session.toolHash = toolHash
+            }
+            encoder.events.end(r)
+          } finally {
+            finish()
           }
-          finish()
         },
         error(e) {
-          failure = e
-          session.needsReplay = true
-          encoder.events.error(e)
-          finish()
+          try {
+            failure = e
+            session.needsReplay = true
+            encoder.events.error(e)
+          } finally {
+            finish()
+          }
         },
+      }
+      // The stream body may be cancelled before or after the turn exists.
+      const bind = (t: Turn) => {
+        owner = t
+        if (bodyCancelled) t.cancel()
       }
       const finishResponse = async (): Promise<Started> => {
         if (!stream) await segment
@@ -188,7 +205,7 @@ export function buildFetch(deps: {
             : encoder.response()
         return { response, settled: segment }
       }
-      return { ev, segment, finishResponse }
+      return { ev, segment, finishResponse, bind }
     }
 
     function watchAbort(turn: Turn, segment: Promise<void>): void {
@@ -205,6 +222,7 @@ export function buildFetch(deps: {
 
     function resume(session: Session, turn: Turn, results: ToolResult[]): Promise<Started> {
       const s = sink(session)
+      s.bind(turn)
       watchAbort(turn, s.segment)
       for (const r of results) turn.resolveToolResult(r.id, r.text, r.isError, s.ev)
       return s.finishResponse()
@@ -242,6 +260,7 @@ export function buildFetch(deps: {
 
       const s = sink(session)
       const t = startTurn(session, blocks, s.ev)
+      s.bind(t)
       watchAbort(t, s.segment)
       return s.finishResponse()
     }

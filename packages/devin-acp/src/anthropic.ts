@@ -87,14 +87,30 @@ function usageBody(u: TurnUsage | undefined) {
   };
 }
 
-export function createStreamEncoder(opts: { model: string; thinking: boolean; internalTools: boolean; stream: boolean }): {
+export function createStreamEncoder(opts: {
+  model: string;
+  thinking: boolean;
+  internalTools: boolean;
+  stream: boolean;
+  onCancel?: () => void;
+}): {
   events: TurnEvents;
   response(): Response;
 } {
   const id = `msg_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
   const enc = new TextEncoder();
   let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const body = opts.stream ? new ReadableStream<Uint8Array>({ start: (c) => void (ctrl = c) }) : undefined;
+  const body = opts.stream
+    ? new ReadableStream<Uint8Array>({
+        start: (c) => void (ctrl = c),
+        cancel: () => {
+          // The client went away: nothing more can be written, and the turn
+          // behind this stream must not keep running unobserved.
+          ctrl = undefined;
+          opts.onCancel?.();
+        },
+      })
+    : undefined;
 
   const blocks: Folded[] = [];
   let index = -1;
@@ -106,7 +122,17 @@ export function createStreamEncoder(opts: { model: string; thinking: boolean; in
 
   const frame = (type: string, data: Record<string, unknown>) => {
     if (!ctrl) return;
-    ctrl.enqueue(enc.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`));
+    try {
+      ctrl.enqueue(enc.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`));
+    } catch {
+      ctrl = undefined;
+    }
+  };
+  const closeStream = () => {
+    try {
+      ctrl?.close();
+    } catch {}
+    ctrl = undefined;
   };
 
   const closeBlock = () => {
@@ -176,14 +202,14 @@ export function createStreamEncoder(opts: { model: string; thinking: boolean; in
       stopReason = stop;
       frame("message_delta", { delta: { stop_reason: stop, stop_sequence: null }, usage: usageBody(usage) });
       frame("message_stop", {});
-      ctrl?.close();
+      closeStream();
     },
     error(e) {
       if (done) return;
       done = true;
       failure = errMessage(e);
       frame("error", { error: { type: "api_error", message: failure } });
-      ctrl?.close();
+      closeStream();
     },
   };
   let stopReason = "end_turn";
