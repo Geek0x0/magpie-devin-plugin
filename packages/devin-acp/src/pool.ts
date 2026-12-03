@@ -153,8 +153,11 @@ export class Pool {
 
     const existing = this.sessions.get(key);
     if (existing) {
-      this.touch(existing);
-      return existing;
+      if (existing.client.alive) {
+        this.touch(existing);
+        return existing;
+      }
+      await this.evict(key);
     }
 
     const wsDir = join(this.cfg.stateDir, "ws");

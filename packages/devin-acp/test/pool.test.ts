@@ -95,6 +95,20 @@ describe("Pool", () => {
     expect(b.sessionId).toBe(a.sessionId);
   });
 
+  it("evicts a session whose child died and returns a fresh one on acquire", async () => {
+    const a = await pool.acquire("dead", opts());
+    const oldPid = (a.client as any).rpc.child.pid as number;
+    process.kill(oldPid, "SIGKILL");
+    await waitFor(() => !a.client.alive);
+    const b = await pool.acquire("dead", opts());
+    const newPid = (b.client as any).rpc.child.pid as number;
+    expect(b).not.toBe(a);
+    expect(b.cwd).not.toBe(a.cwd);
+    expect(newPid).not.toBe(oldPid);
+    expect(b.client.alive).toBe(true);
+    expect(pool.live).toBe(1);
+  });
+
   it("evicts LRU beyond maxLive", async () => {
     await pool.acquire("a", opts());
     await pool.acquire("b", opts());

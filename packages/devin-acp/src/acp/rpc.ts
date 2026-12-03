@@ -95,6 +95,17 @@ export class AcpRpc {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
+  get alive(): boolean {
+    const child = this.child;
+    return (
+      !this.closed &&
+      !this.exitError &&
+      child !== null &&
+      child.exitCode === null &&
+      child.signalCode === null
+    );
+  }
+
   start(): void {
     if (this.started) throw new Error("AcpRpc already started");
     if (this.closed) throw new Error("AcpRpc is closed");

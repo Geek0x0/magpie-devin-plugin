@@ -96,6 +96,10 @@ export class AcpClient {
   /** `sessionId -> toolCallId -> tool_call` enrichment data. */
   private readonly toolCalls = new Map<string, Map<string, ToolCallInfo>>();
 
+  get alive(): boolean {
+    return this.rpc.alive;
+  }
+
   constructor(rpc: AcpRpc, cfg: { cwd: string }) {
     this.rpc = rpc;
     this.cwd = cfg.cwd;
