@@ -215,13 +215,51 @@ describe("fetch", () => {
       { role: "user", content: second },
       ...(third ? [{ role: "assistant", content: "y" }, { role: "user", content: third }] : []),
     ]
-    await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", messages: turns("BBB-old", "") }) })
-    const r = await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", messages: turns("CCC-new", "DDD-last") }) })
+    const system = "SYS-derived"
+    await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", system, messages: turns("BBB-old", "") }) })
+    const r = await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", system, messages: turns("CCC-new", "DDD-last") }) })
     expect(r.status).toBe(200)
-    const prompts = JSON.stringify(traceOf().prompts)
+    const t = traceOf()
+    expect(t.prompts.length).toBe(1)
+    const prompts = JSON.stringify(t.prompts)
+    expect(t.prompts[0].prompt[0]).toEqual({ type: "text", text: "[system]\nSYS-derived" })
     expect(prompts).toContain("DDD-last")
     expect(prompts).not.toContain("BBB-old")
     expect(prompts).not.toContain("CCC-new")
+  })
+
+  it("sends the system prompt once on a fresh session and never again", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "ok" }] })
+    const u1 = { role: "user", content: "one" }
+    await (await f(url(), req({ model: "adaptive", system: "SYS-fresh", messages: [u1] }))).json()
+    const m2 = [u1, { role: "assistant", content: "ok" }, { role: "user", content: "two" }]
+    await (await f(url(), req({ model: "adaptive", system: "SYS-fresh", messages: m2 }))).json()
+    const t = traceOf()
+    expect(t.prompts.length).toBe(2)
+    expect(t.prompts[0].prompt).toEqual([
+      { type: "text", text: "[system]\nSYS-fresh" },
+      { type: "text", text: "one" },
+    ])
+    expect(t.prompts[1].prompt).toEqual([{ type: "text", text: "two" }])
+  })
+
+  it("puts the system prompt first in a rebuild preamble", async () => {
+    const r = await fetchWith({})(
+      url(),
+      req({
+        model: "adaptive",
+        system: [{ type: "text", text: "SYS-replay" }],
+        messages: [
+          { role: "user", content: "q" },
+          { role: "assistant", content: "a" },
+          { role: "user", content: "q2" },
+        ],
+      }),
+    )
+    expect(r.status).toBe(200)
+    const text = traceOf().prompts[0].prompt.map((b: any) => b.text).join("")
+    expect(text.startsWith("[system]\nSYS-replay\n[user] q")).toBe(true)
+    expect(text.match(/SYS-replay/g)).toHaveLength(1)
   })
 
   it("serializes concurrent requests on one key", async () => {

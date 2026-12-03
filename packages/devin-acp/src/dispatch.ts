@@ -62,6 +62,22 @@ function historyMatches(session: Session, parsed: ParsedRequest, idx: number): b
   return session.historyHash === historyHashOf(messages.slice(0, idx), systemOf(parsed))
 }
 
+function systemBlock(system: string): unknown[] {
+  return system ? [{ type: "text", text: `[system]\n${system}` }] : []
+}
+
+/** The caller's system prompt leads only the first prompt of a session; later turns already carry it. */
+function freshBlocks(parsed: ParsedRequest, message: Message): unknown[] {
+  return [...systemBlock(systemOf(parsed)), ...toAcpBlocks(message)]
+}
+
+function rebuildBlocks(parsed: ParsedRequest): unknown[] {
+  const system = systemOf(parsed)
+  const preamble = buildPreamble(parsed.messages)
+  const text = system ? `[system]\n${system}\n${preamble}` : preamble
+  return splitBlocks(text).map((t) => ({ type: "text", text: t }))
+}
+
 export function decideAction(session: Session, parsed: ParsedRequest, ctx: { toolHash: string; turn?: Turn }): Action {
   const { messages } = parsed
   const last = messages[messages.length - 1]
@@ -78,9 +94,10 @@ export function decideAction(session: Session, parsed: ParsedRequest, ctx: { too
     !session.needsReplay &&
     historyMatches(session, parsed, idx)
   ) {
-    return { kind: "new_turn", blocks: toAcpBlocks(messages[idx]) }
+    const fresh = session.historyHash === ""
+    return { kind: "new_turn", blocks: fresh ? freshBlocks(parsed, messages[idx]) : toAcpBlocks(messages[idx]) }
   }
-  return { kind: "rebuild", blocks: splitBlocks(buildPreamble(messages)).map((text) => ({ type: "text", text })) }
+  return { kind: "rebuild", blocks: rebuildBlocks(parsed) }
 }
 
 type Started = { response: Response; settled: Promise<void> }
@@ -254,7 +271,7 @@ export function buildFetch(deps: {
         const mismatch = idx >= 0 && !historyMatches(session, parsed, idx)
         const cleanable = derived && mismatch && !session.needsReplay && !isToolResultMessage(parsed.messages.at(-1))
         session = await replace()
-        if (cleanable) blocks = toAcpBlocks(parsed.messages[idx])
+        if (cleanable) blocks = freshBlocks(parsed, parsed.messages[idx])
       }
       session.needsReplay = false
 
