@@ -59,8 +59,10 @@ async function connectProxy(b: McpBridge): Promise<ProxyClient> {
 
   let buf = "";
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  // stateful UTF-8 decoding across chunks — no U+FFFD on split multi-byte chars
+  child.stdout!.setEncoding("utf8");
   child.stdout!.on("data", (d) => {
-    buf += d.toString("utf8");
+    buf += d;
     for (;;) {
       const idx = buf.indexOf("\n");
       if (idx < 0) break;
@@ -123,6 +125,20 @@ function connectRaw(port: number, handshake: Record<string, unknown>): Promise<n
   });
 }
 
+/** Raw TCP client that performs the correct handshake; exposes write/close. */
+function connectAuthedRaw(port: number, token: string): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, "127.0.0.1");
+    sock.on("connect", () => {
+      sock.write(JSON.stringify({ magpie_bridge_token: token }) + "\n");
+      setTimeout(() => {
+        if (!sock.destroyed) resolve(sock);
+      }, 50);
+    });
+    sock.on("error", reject);
+  });
+}
+
 // ---- tests ----
 
 describe("McpBridge", () => {
@@ -171,6 +187,96 @@ describe("McpBridge", () => {
     const b = await startBridge([]);
     const c = await connectProxy(b);
     expect(await c.listTools()).toEqual([]);
+  });
+
+  it("rejects a missing handshake and malformed first lines", async () => {
+    const b = await startBridge([]);
+    await expect(connectRaw(b.port, { unrelated: true })).rejects.toThrow(/closed/);
+    // malformed JSON as first line — write it manually
+    await expect(
+      new Promise((resolve, reject) => {
+        const sock = net.connect(b.port, "127.0.0.1");
+        sock.on("connect", () => sock.write("not json at all\n"));
+        sock.on("close", () => reject(new Error("socket closed")));
+        sock.on("error", () => {});
+        setTimeout(() => resolve(sock), 150);
+      }),
+    ).rejects.toThrow(/closed/);
+  });
+
+  it("destroys the socket when the pre-auth buffer exceeds 8 KiB", async () => {
+    const b = await startBridge([]);
+    await expect(
+      new Promise((resolve, reject) => {
+        const sock = net.connect(b.port, "127.0.0.1");
+        sock.on("connect", () => sock.write("x".repeat(9000))); // no newline
+        sock.on("close", () => reject(new Error("socket closed")));
+        sock.on("error", () => {});
+        setTimeout(() => resolve(sock), 150);
+      }),
+    ).rejects.toThrow(/closed/);
+  });
+
+  it("a socket closing mid-call makes a later resolve() return false", async () => {
+    const b = await startBridge([tool("read_file")]);
+    let got: BridgeCall | undefined;
+    b.setOnCall((c) => {
+      got = c;
+    });
+    const sock = await connectAuthedRaw(b.port, b.token);
+    sock.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_file", arguments: {} } }) + "\n");
+    await waitFor(() => got !== undefined);
+    sock.destroy();
+    await new Promise((r) => setTimeout(r, 100)); // let the close event land
+    expect(b.resolve(got!.bridgeCallId, "late", false)).toBe(false);
+  });
+
+  it("setTools changes the tools/list result", async () => {
+    const b = await startBridge([tool("first")]);
+    const c = await connectProxy(b);
+    expect(await c.listTools()).toEqual(["first"]);
+    b.setTools([tool("second"), tool("third")]);
+    expect(await c.listTools()).toEqual(["second", "third"]);
+  });
+
+  it("two concurrent connections each get their own correct tool result", async () => {
+    const b = await startBridge([tool("read_file")]);
+    const seen: BridgeCall[] = [];
+    b.setOnCall((c) => seen.push(c));
+    const c1 = await connectProxy(b);
+    const c2 = await connectProxy(b);
+    const p1 = c1.call("read_file", { path: "one" });
+    const p2 = c2.call("read_file", { path: "two" });
+    await waitFor(() => seen.length === 2);
+    const byInput = (path: string) => seen.find((c) => (c.input as any).path === path)!;
+    b.resolve(byInput("two").bridgeCallId, "result-two", false);
+    b.resolve(byInput("one").bridgeCallId, "result-one", false);
+    expect(await p1).toMatchObject({ content: [{ text: "result-one" }] });
+    expect(await p2).toMatchObject({ content: [{ text: "result-two" }] });
+  });
+
+  it("preserves multi-byte UTF-8 characters across chunk boundaries", async () => {
+    const b = await startBridge([tool("read_file")]);
+    let got: BridgeCall | undefined;
+    b.setOnCall((c) => {
+      got = c;
+    });
+    const sock = await connectAuthedRaw(b.port, b.token);
+    sock.setEncoding("utf8");
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "read_file", arguments: { path: "中文路径/文件.txt" } },
+    }) + "\n";
+    // write byte-by-byte in small chunks to force split multi-byte chars
+    const bytes = Buffer.from(line, "utf8");
+    for (let i = 0; i < bytes.length; i += 3) {
+      sock.write(bytes.subarray(i, i + 3));
+    }
+    await waitFor(() => got !== undefined);
+    expect(got!.input).toEqual({ path: "中文路径/文件.txt" });
+    sock.destroy();
   });
 
   it("anthropicToolsToBridgeTools maps anthropic tool shape", () => {

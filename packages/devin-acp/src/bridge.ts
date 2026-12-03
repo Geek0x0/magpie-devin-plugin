@@ -106,16 +106,36 @@ export class McpBridge {
 
   private handleConnection(sock: net.Socket): void {
     this.sockets.add(sock);
-    sock.on("close", () => this.sockets.delete(sock));
+    // stateful UTF-8 decoding: multi-byte characters split across TCP chunks
+    // must not become U+FFFD
+    sock.setEncoding("utf8");
+    sock.on("close", () => {
+      this.sockets.delete(sock);
+      // drop this socket's pending calls so a later resolve() returns false
+      for (const [id, entry] of this.pending) {
+        if (entry.socket === sock) this.pending.delete(id);
+      }
+    });
     sock.on("error", () => {});
 
+    const PRE_AUTH_CAP = 8 * 1024;
+    const LINE_CAP = 16 * 1024 * 1024;
     let buf = "";
     let authed = false;
     sock.on("data", (d) => {
-      buf += d.toString("utf8");
+      buf += d;
       for (;;) {
+        // pre-auth: cap total buffered bytes at 8 KiB; post-auth: cap one line at 16 MiB
+        const cap = authed ? LINE_CAP : PRE_AUTH_CAP;
         const idx = buf.indexOf("\n");
-        if (idx < 0) break;
+        if (idx < 0) {
+          if (buf.length > cap) sock.destroy();
+          return;
+        }
+        if (idx > cap) {
+          sock.destroy();
+          return;
+        }
         const line = buf.slice(0, idx).replace(/\r$/, "");
         buf = buf.slice(idx + 1);
         if (!line.trim()) continue;
@@ -124,7 +144,12 @@ export class McpBridge {
           // destroys the socket before any JSON-RPC is processed.
           let ok = false;
           try {
-            ok = JSON.parse(line)?.magpie_bridge_token === this.token;
+            const presented = JSON.parse(line)?.magpie_bridge_token;
+            if (typeof presented === "string") {
+              const a = Buffer.from(presented, "utf8");
+              const b = Buffer.from(this.token, "utf8");
+              ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+            }
           } catch {}
           if (!ok) {
             sock.destroy();
@@ -173,11 +198,18 @@ export class McpBridge {
     }
 
     if (msg.method === "tools/call") {
+      // a notification-style tools/call can never be answered — reject it
+      // instead of leaking a pending entry
+      if (msg.id === undefined || msg.id === null) return;
+      if (typeof msg.params?.name !== "string" || msg.params.name.length === 0) {
+        this.errorReply(sock, msg.id, -32602, "tools/call requires a non-empty string params.name");
+        return;
+      }
       const bridgeCallId = crypto.randomUUID();
       this.pending.set(bridgeCallId, { socket: sock, rpcId: msg.id });
       const call: BridgeCall = {
         bridgeCallId,
-        name: msg.params?.name,
+        name: msg.params.name,
         input: msg.params?.arguments,
       };
       try {
