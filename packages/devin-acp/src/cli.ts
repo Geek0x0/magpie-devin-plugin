@@ -39,15 +39,22 @@ export function cliPath(): string {
   return process.env.DEVIN_ACP_CLI_PATH || "devin";
 }
 
-type ExecFileError = Error & { code?: string | number; killed?: boolean; signal?: string | null };
+type ExecFileError = Error & {
+  code?: string | number;
+  killed?: boolean;
+  signal?: string | null;
+};
 
 /**
  * Runs `binary` with `args`, resolving stdout as a string. ENOENT (binary not
- * found) becomes `CliMissingError`; a timeout (the child is killed before it
- * exits — surfaced by `execFile` as `killed: true`/`signal: "SIGTERM"` with no
- * `code`, or occasionally `code === null`) becomes `CliTimeoutError`. Any other
- * non-zero exit is returned to the caller as the raw stdout/stderr so callers
- * can distinguish "ran but reported signed-out" from "crashed".
+ * found) becomes `CliMissingError`. An oversized output (stdout/stderr past
+ * `MAX_BUFFER`) is reported by Node as `code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"`
+ * and is checked for first so it is never misreported as a timeout; it becomes
+ * a plain `Error` naming the 16MB limit. A real timeout (the child is killed
+ * before it exits — surfaced by `execFile` as `killed: true` with
+ * `signal: "SIGTERM"`) becomes `CliTimeoutError`. Any other non-zero exit is
+ * returned to the caller as the raw stdout/stderr so callers can distinguish
+ * "ran but reported signed-out" from "crashed".
  */
 function run(binary: string, args: string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -58,7 +65,15 @@ function run(binary: string, args: string[], timeoutMs: number): Promise<{ stdou
           reject(new CliMissingError(binary));
           return;
         }
-        if (execErr.killed === true || execErr.signal === "SIGTERM") {
+        if (execErr.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+          reject(
+            new Error(
+              `devin CLI command produced more than the 16MB output limit: ${args.join(" ")}`,
+            ),
+          );
+          return;
+        }
+        if (execErr.killed === true && execErr.signal === "SIGTERM") {
           reject(new CliTimeoutError(args, timeoutMs));
           return;
         }
@@ -79,9 +94,11 @@ function cleanLine(line: string): string {
 
 /**
  * Parses `devin auth status` output. Presence of `Logged in` anywhere in the
- * output means signed in; labeled fields (`Plan`, `Name`, `Email`, `User ID`)
- * are picked up line by line, tolerant of the multi-space column alignment
- * the CLI prints (e.g. `Plan  Max`).
+ * output means signed in; labeled fields (`Plan`, `Name`, `Email`, `User ID`,
+ * `Tier`) are picked up line by line. The real CLI prints an indented
+ * `Label:` (colon) followed by column-aligned whitespace, e.g.
+ * `  Name:              Ada`; the colon-less fixture form (`Name  Ada`) is
+ * also tolerated since matching it costs nothing extra.
  */
 function parseAuthStatus(stdout: string): AuthStatus {
   const signedIn = /Logged in/.test(stdout);
@@ -91,7 +108,7 @@ function parseAuthStatus(stdout: string): AuthStatus {
   for (const raw of stdout.split("\n")) {
     const line = cleanLine(raw);
     if (line.length === 0) continue;
-    const match = line.match(/^(Plan|Name|Email|User ID|Tier)\s{1,}(.+)$/i);
+    const match = line.match(/^(Plan|Name|Email|User ID|Tier)\s*:?\s+(.+)$/i);
     if (!match) continue;
     const [, label, value] = match;
     const trimmedValue = value.trim();
@@ -117,23 +134,41 @@ function parseAuthStatus(stdout: string): AuthStatus {
 }
 
 type AuthStatusCacheEntry = { fetchedAt: number; status: AuthStatus };
-let authStatusCache: AuthStatusCacheEntry | undefined;
+const authStatusCacheByBinary = new Map<string, AuthStatusCacheEntry>();
+
+/** Test-only hook: clears the per-binary auth status cache. */
+export function __resetAuthStatusCacheForTests(): void {
+  authStatusCacheByBinary.clear();
+}
 
 /**
  * Runs `devin auth status`, parsing a signed-in/signed-out `AuthStatus`.
- * Cached for 60s; pass `force: true` to bypass the cache (always re-runs the
- * CLI and refreshes the cache on success). 5s timeout.
+ * Cached for 60s, keyed by the resolved binary path (so different `binary`
+ * overrides — as used by tests — never share a cache slot); pass
+ * `force: true` to bypass the cache (always re-runs the CLI and refreshes
+ * the cache on success). 5s timeout.
+ *
+ * `opts.now` overrides the clock used for cache freshness checks and for the
+ * timestamp stored on a fresh cache entry; it exists so tests can advance
+ * "time" deterministically instead of sleeping. It does not affect the CLI
+ * timeout, which is wall-clock via `execFile`.
  */
-export async function readAuthStatus(opts?: { binary?: string; force?: boolean }): Promise<AuthStatus> {
-  const now = Date.now();
-  if (!opts?.force && authStatusCache && now - authStatusCache.fetchedAt < AUTH_STATUS_CACHE_TTL_MS) {
-    return authStatusCache.status;
+export async function readAuthStatus(opts?: {
+  binary?: string;
+  force?: boolean;
+  now?: number;
+}): Promise<AuthStatus> {
+  const binary = opts?.binary ?? cliPath();
+  const now = opts?.now ?? Date.now();
+  const cached = authStatusCacheByBinary.get(binary);
+  if (!opts?.force && cached && now - cached.fetchedAt < AUTH_STATUS_CACHE_TTL_MS) {
+    return cached.status;
   }
 
-  const binary = opts?.binary ?? cliPath();
   const { stdout } = await run(binary, ["auth", "status"], AUTH_STATUS_TIMEOUT_MS);
   const status = parseAuthStatus(stdout);
-  authStatusCache = { fetchedAt: now, status };
+  const fetchedAt = opts?.now ?? Date.now();
+  authStatusCacheByBinary.set(binary, { fetchedAt, status });
   return status;
 }
 
@@ -145,6 +180,14 @@ export async function readAuthStatus(opts?: { binary?: string; force?: boolean }
 export async function listModelsJson(opts?: { binary?: string; timeoutMs?: number }): Promise<unknown> {
   const binary = opts?.binary ?? cliPath();
   const timeoutMs = opts?.timeoutMs ?? AUTH_STATUS_TIMEOUT_MS;
-  const { stdout } = await run(binary, ["models", "list", "--format", "json"], timeoutMs);
-  return JSON.parse(stdout);
+  const command = ["models", "list", "--format", "json"];
+  const { stdout } = await run(binary, command, timeoutMs);
+  try {
+    return JSON.parse(stdout);
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(
+      `devin CLI command "${[binary, ...command].join(" ")}" did not produce valid JSON: ${message}`,
+    );
+  }
 }
