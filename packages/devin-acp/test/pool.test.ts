@@ -149,6 +149,29 @@ describe("Pool", () => {
     expect(await pool.has("a")).toBe(false);
   });
 
+  it("never evicts a busy session for maxLive", async () => {
+    const a = await pool.acquire("a", opts());
+    a.busy = true;
+    await pool.acquire("b", opts());
+    await pool.acquire("c", opts());
+    expect(await pool.has("a")).toBe(true);
+    expect(await pool.has("b")).toBe(false);
+    expect(pool.live).toBe(2);
+  });
+
+  it("lets the cap be exceeded when every other session is busy", async () => {
+    const a = await pool.acquire("a", opts());
+    const b = await pool.acquire("b", opts());
+    a.busy = true;
+    b.busy = true;
+    await pool.acquire("c", opts());
+    expect(pool.live).toBe(3);
+    b.busy = false;
+    pool.sweep();
+    expect(pool.live).toBe(2);
+    expect(await pool.has("b")).toBe(false);
+  });
+
   it("does not idle-evict a parked session", async () => {
     const s = await pool.acquire("k", opts());
     s.parkedAt = Date.now();

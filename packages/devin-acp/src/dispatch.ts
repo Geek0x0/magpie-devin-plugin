@@ -124,6 +124,7 @@ export function buildFetch(deps: {
   const { pool, options } = deps
   const cancelWaitMs = deps.cancelWaitMs ?? CANCEL_WAIT_MS
   const locks = new Map<string, Promise<unknown>>()
+  const busyToken = new WeakMap<Session, object>()
 
   // pool.acquire is not deduplicated, so acquire/evict for one key is serialized here.
   function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -239,6 +240,18 @@ export function buildFetch(deps: {
       return { ev, segment, finishResponse, bind }
     }
 
+    // A session is busy while a response segment is streaming; capacity
+    // eviction skips it. A parked turn is not busy (its segment ended) and
+    // keeps the pool's parked-session policy.
+    function markBusy(session: Session, segment: Promise<void>): void {
+      const token = {}
+      session.busy = true
+      busyToken.set(session, token)
+      void segment.finally(() => {
+        if (busyToken.get(session) === token) session.busy = false
+      })
+    }
+
     function watchAbort(turn: Turn, segment: Promise<void>): void {
       const signal = request.signal
       if (!signal) return
@@ -254,6 +267,7 @@ export function buildFetch(deps: {
     function resume(session: Session, turn: Turn, results: ToolResult[]): Promise<Started> {
       const s = sink(session)
       s.bind(turn)
+      markBusy(session, s.segment)
       watchAbort(turn, s.segment)
       for (const r of results) turn.resolveToolResult(r.id, r.text, r.isError, s.ev)
       return s.finishResponse()
@@ -294,6 +308,7 @@ export function buildFetch(deps: {
       session.needsReplay = false
 
       const s = sink(session)
+      markBusy(session, s.segment)
       const t = startTurn(session, blocks, s.ev)
       s.bind(t)
       watchAbort(t, s.segment)

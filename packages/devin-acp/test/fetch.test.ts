@@ -22,6 +22,7 @@ type FetchOpts = {
   stopReason?: AcpStopReason
   cancelWaitMs?: number
   promptUsage?: Record<string, number>
+  maxLive?: number
 }
 
 const BINARY = fileURLToPath(new URL("./fixtures/fake-devin", import.meta.url))
@@ -47,7 +48,7 @@ function fetchWith(o: FetchOpts = {}) {
     stateDir,
     sandbox: true,
     sessionMode: "accept-edits",
-    maxLive: 4,
+    maxLive: o.maxLive ?? 4,
     idleMs: 600_000,
   })
   pools.push(pool)
@@ -330,6 +331,18 @@ describe("fetch", () => {
     expect((await r.json()).usage).toMatchObject({ input_tokens: 10, output_tokens: 2 })
     const u = await buildUsage({ readAuthStatus: async () => ({ signedIn: true }) as any })
     expect(u.windows).toEqual([])
+  })
+
+  it("does not evict a session with a live turn when another key needs room", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "kept" }], hold: 300, maxLive: 1 })
+    const body = { model: "adaptive", messages: [{ role: "user", content: "hi" }] }
+    const other = { ...req(body), headers: { "content-type": "application/json", "x-devin-acp-session": "s2" } }
+    const first = f(url(), req(body))
+    await new Promise((r) => setTimeout(r, 100))
+    const [a, b] = await Promise.all([first, f(url(), other)])
+    expect(a.status).toBe(200)
+    expect(JSON.stringify(await a.json())).toContain("kept")
+    expect(b.status).toBe(200)
   })
 
   it("serializes concurrent requests on one key", async () => {

@@ -39,6 +39,8 @@ export type Session = {
   lastUsedAt: number;
   parkedAt: number | null;
   needsReplay?: boolean;
+  /** Set while a turn is running on this session; busy sessions are never evicted for capacity or idleness. */
+  busy?: boolean;
 };
 
 export type AcquireOpts = {
@@ -305,7 +307,7 @@ export class Pool {
    */
   sweep(now: number = Date.now()): void {
     for (const [key, session] of [...this.sessions]) {
-      if (session.parkedAt === null && now - session.lastUsedAt > this.cfg.idleMs) {
+      if (session.parkedAt === null && !session.busy && now - session.lastUsedAt > this.cfg.idleMs) {
         void this.evict(key);
       }
     }
@@ -355,11 +357,12 @@ export class Pool {
    * Enforce maxLive immediately (not just in the 30s sweep). Eviction order:
    * non-parked sessions by least-recently-used first; only when everything
    * left is parked, the earliest-parked session goes. The just-acquired
-   * session is never a candidate.
+   * session and busy sessions (a live turn) are never candidates; when
+   * nothing else is left the cap is exceeded until the next sweep.
    */
   private enforceMaxLive(protectedSession: Session | null): void {
     while (this.sessions.size > this.cfg.maxLive) {
-      let candidates = [...this.sessions.values()].filter((s) => s !== protectedSession);
+      const candidates = [...this.sessions.values()].filter((s) => s !== protectedSession && !s.busy);
       if (candidates.length === 0) return;
       const unParked = candidates.filter((s) => s.parkedAt === null);
       let victim: Session;
