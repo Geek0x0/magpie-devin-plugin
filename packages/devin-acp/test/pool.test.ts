@@ -1,0 +1,168 @@
+import { existsSync, mkdtempSync, mkdirSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { BridgeCall } from "../src/bridge.ts";
+import { Pool, type PoolConfig, spawnDevin } from "../src/pool.ts";
+import type { SessionMode } from "../src/types.ts";
+
+// ---- helpers ----
+
+const BINARY = fileURLToPath(new URL("./fixtures/fake-devin", import.meta.url));
+
+function cfg(): PoolConfig {
+  const stateDir = mkdtempSync(join(tmpdir(), "devin-acp-pool-"));
+  mkdirSync(join(stateDir, "ws"), { recursive: true });
+  return {
+    binary: BINARY,
+    stateDir,
+    sandbox: true,
+    sessionMode: "accept-edits" as SessionMode,
+    maxLive: 2,
+    idleMs: 600_000,
+  };
+}
+
+/** Shared recorder: every acquire's onToolCall pushes here; reset per test. */
+const toolCalls: BridgeCall[] = [];
+
+function opts(_key?: string) {
+  return {
+    model: "adaptive",
+    tools: [{ name: "echo", description: "", inputSchema: { type: "object" } }],
+    onToolCall(c: BridgeCall): void {
+      toolCalls.push(c);
+    },
+  };
+}
+
+const pools: Pool[] = [];
+
+function poolWith(overrides: Partial<PoolConfig>): Pool {
+  const p = new Pool({ ...cfg(), ...overrides });
+  pools.push(p);
+  return p;
+}
+
+let pool: Pool;
+
+beforeAll(() => {
+  // The pool spawns fake-devin inheriting our env; the fixture exits
+  // immediately unless both variables are present.
+  process.env.DEVIN_ACP_SCENARIO ??= JSON.stringify({ steps: [] });
+  process.env.DEVIN_ACP_TRACE ??= join(mkdtempSync(join(tmpdir(), "devin-acp-trace-")), "trace.json");
+});
+
+beforeEach(() => {
+  toolCalls.length = 0;
+  pool = poolWith({});
+});
+
+afterEach(async () => {
+  for (const p of pools.splice(0)) {
+    await p.shutdown().catch(() => {});
+  }
+});
+
+function isRunning(s: { client: unknown }): boolean {
+  const child = (s.client as any).rpc.child;
+  return child.exitCode === null && child.signalCode === null;
+}
+
+async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > ms) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+// ---- tests ----
+
+describe("Pool", () => {
+  it("spawns detached with sandbox before acp", async () => {
+    const p = spawnDevin(cfg(), ["--model", "adaptive"]);
+    expect(p.spawnargs.slice(1)).toEqual(["--sandbox", "acp", "--process-model", "in-process", "--model", "adaptive"]);
+    expect((p as any).spawnfile).toBe(cfg().binary);
+    p.kill("SIGKILL");
+  });
+
+  it("reuses the session for the same key", async () => {
+    const a = await pool.acquire("k", opts());
+    const b = await pool.acquire("k", opts());
+    expect(b.sessionId).toBe(a.sessionId);
+  });
+
+  it("evicts LRU beyond maxLive", async () => {
+    await pool.acquire("a", opts());
+    await pool.acquire("b", opts());
+    await pool.acquire("c", opts());
+    expect(pool.live).toBe(2);
+    expect(await pool.has("a")).toBe(false);
+  });
+
+  it("does not idle-evict a parked session", async () => {
+    const s = await pool.acquire("k", opts());
+    s.parkedAt = Date.now();
+    pool.sweep(Date.now() + 60_000);
+    expect(await pool.has("k")).toBe(true);
+  });
+
+  it("evicts an all-parked pool by oldest park and closes its pending MCP call", async () => {
+    const p = poolWith({ maxLive: 1 });
+    const a = await p.acquire("a", opts());
+    a.parkedAt = 1_000;
+
+    // Open a raw MCP socket to a's bridge and leave a tools/call pending, so
+    // eviction observably closes the in-flight call's transport.
+    const sock = net.connect(a.bridge.port, "127.0.0.1");
+    const closed = new Promise<void>((resolve) => {
+      sock.on("close", () => resolve());
+      sock.on("error", () => {});
+      sock.on("data", () => {}); // keep the socket flowing; bun defers destroy of paused sockets
+    });
+    await new Promise<void>((resolve) => sock.on("connect", () => resolve()));
+    sock.write(JSON.stringify({ magpie_bridge_token: a.bridge.token }) + "\n");
+    sock.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+    sock.write(
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo", arguments: {} } }) + "\n",
+    );
+    await waitFor(() => toolCalls.length === 1);
+
+    // maxLive is 1 and `a` is the only candidate, so acquiring `b` must evict
+    // `a` right here inside acquire — the sweep below is then a no-op.
+    const b = await p.acquire("b", opts());
+    b.parkedAt = 2_000;
+    p.sweep(3_000);
+
+    expect(await p.has("a")).toBe(false);
+    expect(await p.has("b")).toBe(true);
+    await closed;
+    expect(sock.destroyed).toBe(true);
+  });
+
+  it("kills the whole process group and removes the cwd on evict", async () => {
+    const s = await pool.acquire("k", opts());
+    const cwd = s.cwd;
+    await pool.evict("k");
+    expect(existsSync(cwd)).toBe(false);
+    await waitFor(() => !isRunning(s));
+    expect(isRunning(s)).toBe(false);
+  });
+
+  it("answers permission requests with the first allow option", async () => {
+    const s = await pool.acquire("k", opts());
+    const handler = s.client["permissionHandler"] as unknown as (req: unknown) => Promise<unknown>;
+    const out = await handler({
+      sessionId: s.sessionId,
+      toolCall: {},
+      options: [
+        { optionId: "no", kind: "reject_once" },
+        { optionId: "yes", kind: "allow_once" },
+      ],
+    });
+    expect(out).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+  });
+});
