@@ -1,13 +1,17 @@
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs"
+import { createServer, type Server } from "node:http"
+import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { afterEach, describe, expect, it } from "vitest"
-import { buildFetch } from "../src/dispatch.ts"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { buildFetch, DUPLICATE_TOOL_RESULT } from "../src/dispatch.ts"
 import { AcpRpcError } from "../src/acp/rpc.ts"
 import { CliMissingError, CliTimeoutError } from "../src/cli.ts"
 import { classify } from "../src/errors.ts"
+import { fetchImage, ImageFetchError } from "../src/images.ts"
 import { Pool } from "../src/pool.ts"
+import { activeTurn } from "../src/turn.ts"
 import { buildUsage, forgetUsage } from "../src/usage.ts"
 import type { AcpStopReason } from "../src/types.ts"
 
@@ -62,6 +66,7 @@ function fetchWith(o: FetchOpts = {}) {
 }
 
 const poolOf = () => current!
+const activeTurnOf = () => activeTurn([...(poolOf() as any).sessions.values()][0])!
 const traceOf = () => JSON.parse(readFileSync(tracePath, "utf8")) as { prompts: any[]; cancels: any[]; overlaps?: number }
 const url = () => "http://127.0.0.1:0/devin-acp/v1/messages"
 const req = (body: unknown): RequestInit => ({
@@ -431,6 +436,206 @@ describe("fetch", () => {
     expect(Date.now() - t0).toBeGreaterThanOrEqual(550)
     expect(traceOf().prompts.length).toBe(2)
   })
+  describe("review fixes", () => {
+    const tools = [{ name: "read_file", description: "", input_schema: { type: "object" } }]
+    const q = { role: "user", content: "hi" }
+    const result = (id: string, content: string) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] })
+
+    it("F1: resolves split tool results one request at a time without hanging", async () => {
+      const f = fetchWith({
+        steps: [
+          { type: "parallelToolCalls", calls: [{ name: "read_file", input: { p: "a" } }, { name: "read_file", input: { p: "b" } }] } as any,
+          { type: "text", text: "after-both" },
+        ],
+      })
+      const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+      const [a, b] = r1.content.filter((c: any) => c.type === "tool_use")
+      expect(b).toBeTruthy()
+      const asst = { role: "assistant", content: [a, b] }
+
+      const r2 = await f(url(), req({ model: "adaptive", tools, messages: [q, asst, result(a.id, "A")] }))
+      expect(r2.status).toBe(200)
+      const j2 = await r2.json()
+      expect(j2.stop_reason).toBe("end_turn")
+      expect(JSON.stringify(j2)).not.toContain("after-both")
+      expect(poolOf().parkedCount()).toBe(1)
+
+      const r3 = await f(url(), req({ model: "adaptive", tools, messages: [q, asst, result(a.id, "A"), result(b.id, "B")] }))
+      expect(JSON.stringify(await r3.json())).toContain("after-both")
+      expect(poolOf().parkedCount()).toBe(0)
+      expect(traceOf().prompts.length).toBe(1)
+      expect(traceOf().cancels).toEqual([])
+    }, 8000)
+
+    it("F1: collects results spread over consecutive tool-result messages in one request", async () => {
+      const f = fetchWith({
+        steps: [
+          { type: "parallelToolCalls", calls: [{ name: "read_file", input: { p: "a" } }, { name: "read_file", input: { p: "b" } }] } as any,
+          { type: "text", text: "after-both" },
+        ],
+      })
+      const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+      const [a, b] = r1.content.filter((c: any) => c.type === "tool_use")
+      const r2 = await f(url(), req({ model: "adaptive", tools, messages: [q, { role: "assistant", content: [a, b] }, result(a.id, "A"), result(b.id, "B")] }))
+      expect(JSON.stringify(await r2.json())).toContain("after-both")
+      expect(traceOf().prompts.length).toBe(1)
+    }, 8000)
+
+    it("F1: answers a duplicate of a consumed tool result without touching the parked turn", async () => {
+      const f = fetchWith({
+        steps: [
+          { type: "toolCall", name: "read_file", input: { path: "a" } },
+          { type: "toolCall", name: "read_file", input: { path: "b" } },
+          { type: "text", text: "done" },
+        ],
+      })
+      const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+      const a = r1.content.find((c: any) => c.type === "tool_use")
+      const m2 = [q, { role: "assistant", content: [a] }, result(a.id, "A")]
+      const r2 = await (await f(url(), req({ model: "adaptive", tools, messages: m2 }))).json()
+      const b = r2.content.find((c: any) => c.type === "tool_use")
+      expect(b).toBeTruthy()
+      const session = [...(poolOf() as any).sessions.values()][0]
+      const pendingBefore = [...activeTurnOf().pending.keys()]
+
+      const dup = await f(url(), req({ model: "adaptive", tools, messages: m2 }))
+      expect(dup.status).toBe(200)
+      const dj = await dup.json()
+      expect(dj.stop_reason).toBe("end_turn")
+      expect(dj.content).toEqual([{ type: "text", text: DUPLICATE_TOOL_RESULT }])
+      expect(activeTurnOf().parked).toBe(true)
+      expect([...activeTurnOf().pending.keys()]).toEqual(pendingBefore)
+      expect(session.parkedAt).not.toBeNull()
+      expect(traceOf().cancels).toEqual([])
+
+      const r3 = await (await f(url(), req({ model: "adaptive", tools, messages: [...m2, { role: "assistant", content: [b] }, result(b.id, "B")] }))).json()
+      expect(JSON.stringify(r3)).toContain("done")
+      expect(traceOf().prompts.length).toBe(1)
+    })
+
+    it("F1: a tool result followed by a normal user message starts a new turn", async () => {
+      const f = fetchWith({ steps: [{ type: "toolCall", name: "read_file", input: {} }] })
+      const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+      const a = r1.content.find((c: any) => c.type === "tool_use")
+      const r2 = await f(
+        url(),
+        req({ model: "adaptive", tools, messages: [q, { role: "assistant", content: [a] }, result(a.id, "A"), { role: "user", content: "fresh-question" }] }),
+      )
+      expect(r2.status).toBe(200)
+      await r2.text()
+      const t = traceOf()
+      expect(t.cancels.length).toBeGreaterThan(0)
+      expect(t.prompts.length).toBe(2)
+      expect(t.prompts[1].sessionId).toBe(t.prompts[0].sessionId)
+      expect(t.prompts[1].prompt).toEqual([{ type: "text", text: "fresh-question" }])
+    })
+
+    it("F3: keys the session on metadata.session_id when no header is sent", async () => {
+      const f = fetchWith({})
+      const h = { method: "POST", headers: { "content-type": "application/json" } }
+      const metadata = { session_id: "meta-1" }
+      const u1 = { role: "user", content: "one" }
+      await (await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", metadata, messages: [u1] }) })).json()
+      const m2 = [u1, { role: "assistant", content: "ok" }, { role: "user", content: "two" }]
+      await (await f(url(), { ...h, body: JSON.stringify({ model: "adaptive", metadata, messages: m2 }) })).json()
+      expect([...(poolOf() as any).sessions.keys()]).toEqual(["meta-1"])
+      const t = traceOf()
+      expect(t.prompts.length).toBe(2)
+      expect(t.prompts[1].sessionId).toBe(t.prompts[0].sessionId)
+      expect(t.prompts[1].prompt).toEqual([{ type: "text", text: "two" }])
+    })
+
+    it("F5: keeps the text of a mixed text + tool_result user message", async () => {
+      const f = fetchWith({})
+      const mixed = { role: "user", content: [{ type: "text", text: "MIXED-TEXT" }, { type: "tool_result", tool_use_id: "ghost", content: "R" }] }
+      await (await f(url(), req({ model: "adaptive", messages: [mixed] }))).json()
+      await (await f(url(), req({ model: "adaptive", messages: [mixed, { role: "assistant", content: "ok" }, { role: "user", content: "two" }] }))).json()
+      const t = traceOf()
+      expect(JSON.stringify(t.prompts[0].prompt)).toContain("MIXED-TEXT")
+      // Dispatch and replay agree the mixed message is a user turn, so the
+      // history hash matches and the follow-up continues in-session.
+      expect(t.prompts.length).toBe(2)
+      expect(t.prompts[1].prompt).toEqual([{ type: "text", text: "two" }])
+    })
+
+    describe("F7: URL images", () => {
+      // 1x1 transparent PNG
+      const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64")
+      let server: Server
+      let base = ""
+      beforeAll(async () => {
+        server = createServer((rq, rs) => {
+          if (rq.url === "/ok.png") {
+            rs.writeHead(200, { "content-type": "image/png" })
+            rs.end(PNG)
+          } else if (rq.url === "/big.png") {
+            // No content-length: the cap must hold while streaming.
+            rs.writeHead(200, { "content-type": "image/png", "transfer-encoding": "chunked" })
+            const chunk = Buffer.alloc(1024 * 1024)
+            let sent = 0
+            const pump = () => {
+              while (sent < 11) {
+                sent++
+                if (!rs.write(chunk)) return void rs.once("drain", pump)
+              }
+              rs.end()
+            }
+            pump()
+          } else if (rq.url === "/text") {
+            rs.writeHead(200, { "content-type": "text/html" })
+            rs.end("<html>")
+          } else {
+            rs.writeHead(404)
+            rs.end()
+          }
+        })
+        await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+        base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      })
+      afterAll(async () => {
+        server.closeAllConnections?.()
+        await new Promise<void>((r) => server.close(() => r()))
+      })
+      const imageMsg = (u: string) => ({ role: "user", content: [{ type: "text", text: "look" }, { type: "image", source: { type: "url", url: u } }] })
+
+      it("downloads a URL image into a base64 ACP block", async () => {
+        const r = await fetchWith({})(url(), req({ model: "adaptive", messages: [imageMsg(`${base}/ok.png`)] }))
+        expect(r.status).toBe(200)
+        await r.text()
+        expect(traceOf().prompts[0].prompt).toEqual([
+          { type: "text", text: "look" },
+          { type: "image", mimeType: "image/png", data: PNG.toString("base64") },
+        ])
+      })
+
+      it("answers 400 naming the URL for a 404 image", async () => {
+        const u = `${base}/missing.png`
+        const r = await fetchWith({})(url(), req({ model: "adaptive", messages: [imageMsg(u)] }))
+        expect(r.status).toBe(400)
+        const body = await r.json()
+        expect(body.error.type).toBe("invalid_request_error")
+        expect(body.error.message).toContain(u)
+        expect(body.error.message).toContain("404")
+      })
+
+      it("answers 400 naming the URL for an oversized image", async () => {
+        const u = `${base}/big.png`
+        const r = await fetchWith({})(url(), req({ model: "adaptive", messages: [imageMsg(u)] }))
+        expect(r.status).toBe(400)
+        const body = await r.json()
+        expect(body.error.message).toContain(u)
+        expect(body.error.message).toMatch(/larger than/)
+      })
+
+      it("rejects non-http schemes, wrong content types and timeouts", async () => {
+        await expect(fetchImage("file:///etc/passwd")).rejects.toBeInstanceOf(ImageFetchError)
+        await expect(fetchImage(`${base}/text`)).rejects.toThrow(/unsupported content type text\/html/)
+        const hang = (async (_u: string, init?: RequestInit) =>
+          new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))))) as typeof fetch
+        await expect(fetchImage(`${base}/ok.png`, { timeoutMs: 20, fetchImpl: hang })).rejects.toThrow(/timed out after 20ms/)
+      })
+    })
+  })
 })
 
 describe("classify", () => {
@@ -441,8 +646,18 @@ describe("classify", () => {
     expect(classify(new AcpRpcError("bad", -32602)).status).toBe(400)
     expect(classify(new Error("boom")).status).toBe(500)
   })
+  it("keeps a -32602 reply mentioning sandbox a 400", () => {
+    expect(classify(new AcpRpcError("unknown model: sandbox-model", -32602))).toMatchObject({ status: 400, type: "invalid_request_error" })
+    expect(classify(new AcpRpcError("tool sandbox said no", -32603)).status).toBe(500)
+  })
   it("maps sandbox failures to api_error 503 with an install hint", () => {
-    for (const err of [new Error("bwrap: setting up uid map: Permission denied"), new AcpRpcError("sandbox failed to start", -32603)]) {
+    // Review fix F8: only startup/transport failures get the sandbox hint, so
+    // the RPC case is now a child exit (-32003, transport) instead of a
+    // well-formed -32603 reply from a running server.
+    for (const err of [
+      new Error("bwrap: setting up uid map: Permission denied"),
+      new AcpRpcError("ACP child exited (code=1): sandbox failed to start", -32003, undefined, true),
+    ]) {
       const c = classify(err)
       expect(c).toMatchObject({ status: 503, type: "api_error" })
       expect(c.message).toMatch(/install bubblewrap or disable sandbox/)

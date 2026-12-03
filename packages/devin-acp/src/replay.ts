@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ContentBlock, Message } from "./types.ts";
+import { isToolResultOnly, type ContentBlock, type Message } from "./types.ts";
 
 /** Options for {@link buildPreamble}. */
 export type BuildPreambleOptions = {
@@ -34,13 +34,6 @@ function truncateToBytes(text: string, maxBytes: number): string {
   return text.slice(0, end) + marker;
 }
 
-/** Returns true if `content` is a pure tool_result message (array of only tool_result blocks). */
-function isToolResultMessage(content: string | ContentBlock[]): boolean {
-  if (typeof content === "string") return false;
-  if (content.length === 0) return false;
-  return content.every((block) => block.type === "tool_result");
-}
-
 /** Joins the text blocks found in `content`, or returns the string content as-is. */
 function textOf(content: string | ContentBlock[]): string {
   if (typeof content === "string") return content;
@@ -58,7 +51,7 @@ function textOf(content: string | ContentBlock[]): string {
  */
 export function historyHashOf(messages: Message[], system: string): string {
   const users = messages
-    .filter((message) => message.role === "user" && !isToolResultMessage(message.content))
+    .filter((message) => message.role === "user" && !isToolResultOnly(message))
     .map((message) => textOf(message.content));
   const payload = JSON.stringify({ system, users });
   return createHash("sha256").update(payload, "utf8").digest("hex");

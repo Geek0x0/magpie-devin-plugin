@@ -1,4 +1,5 @@
 import type { BridgeCall } from "./bridge.ts";
+import { ImageFetchError, type ResolvedImage } from "./images.ts";
 import type { TurnEvents, TurnUsage } from "./turn.ts";
 import type { AcpStopReason, ContentBlock, Message, ParsedRequest } from "./types.ts";
 
@@ -20,6 +21,10 @@ export function parseRequest(body: unknown): ParsedRequest {
           ? { type: "disabled" }
           : { type: "enabled", budget_tokens: typeof t.budget_tokens === "number" ? t.budget_tokens : 0 }
         : undefined;
+  const metadata: ParsedRequest["metadata"] =
+    b.metadata && typeof b.metadata === "object" && typeof b.metadata.session_id === "string"
+      ? { session_id: b.metadata.session_id }
+      : undefined;
   const maxTokens = typeof b.max_tokens === "number" ? b.max_tokens : typeof b.max_completion_tokens === "number" ? b.max_completion_tokens : undefined;
   return {
     model: typeof b.model === "string" ? b.model : "",
@@ -29,16 +34,26 @@ export function parseRequest(body: unknown): ParsedRequest {
     stream: typeof b.stream === "boolean" ? b.stream : undefined,
     thinking,
     maxTokens,
+    ...(metadata ? { metadata } : {}),
   };
 }
 
-export function toAcpBlocks(message: Message): unknown[] {
+/**
+ * ACP prompt blocks for one user message. URL image sources must already be
+ * downloaded into `images` (see `resolveImages`); one that is missing there
+ * throws `ImageFetchError` instead of being dropped.
+ */
+export function toAcpBlocks(message: Message, images?: Map<string, ResolvedImage>): unknown[] {
   if (typeof message.content === "string") return [{ type: "text", text: message.content }];
   const out: unknown[] = [];
   for (const blk of message.content ?? []) {
     if (blk?.type === "text") out.push({ type: "text", text: blk.text });
     else if (blk?.type === "image" && blk.source?.type === "base64") {
       out.push({ type: "image", mimeType: blk.source.media_type, data: blk.source.data });
+    } else if (blk?.type === "image" && blk.source?.type === "url") {
+      const img = images?.get(blk.source.url);
+      if (!img) throw new ImageFetchError(blk.source.url, "image was not downloaded");
+      out.push({ type: "image", mimeType: img.mimeType, data: img.data });
     }
   }
   return out.length ? out : [{ type: "text", text: "" }];

@@ -5,10 +5,11 @@ import { anthropicToolsToBridgeTools, toolHashOf } from "./bridge.ts"
 import type { AuthStatus } from "./cli.ts"
 import type { PluginOptions } from "./contract.ts"
 import { classify } from "./errors.ts"
+import { resolveImages, type ResolvedImage } from "./images.ts"
 import type { Pool, Session } from "./pool.ts"
 import { buildPreamble, historyHashOf, splitBlocks } from "./replay.ts"
 import { activeTurn, queueFor, startTurn, type Turn, type TurnEvents } from "./turn.ts"
-import type { ContentBlock, Message, ParsedRequest } from "./types.ts"
+import { isToolResultOnly, type ContentBlock, type Message, type ParsedRequest } from "./types.ts"
 import { forgetUsage, recordUsage } from "./usage.ts"
 
 type ToolResult = { id: string; text: string; isError: boolean }
@@ -17,6 +18,10 @@ export type Action =
   | { kind: "resume"; results: ToolResult[] }
   | { kind: "new_turn"; blocks: unknown[] }
   | { kind: "rebuild"; blocks: unknown[] }
+  | { kind: "duplicate" }
+
+/** Text of the answer to a tool result the parked turn has already consumed. */
+export const DUPLICATE_TOOL_RESULT = "(duplicate tool result ignored)"
 
 function textOf(content: string | ContentBlock[] | undefined): string {
   if (typeof content === "string") return content
@@ -31,22 +36,29 @@ function systemOf(parsed: ParsedRequest): string {
   return ""
 }
 
-function isToolResultMessage(m: Message | undefined): boolean {
-  return !!m && Array.isArray(m.content) && m.content.some((b) => b?.type === "tool_result")
-}
-
 function lastUserIndex(messages: Message[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user" && !isToolResultMessage(messages[i])) return i
+    if (messages[i].role === "user" && !isToolResultOnly(messages[i])) return i
   }
   return -1
+}
+
+/**
+ * Tool results of the trailing run of consecutive tool-result-only user
+ * messages, earliest message first. A client may post the results of one
+ * parked batch split across several such messages.
+ */
+function trailingToolResults(messages: Message[]): ToolResult[] {
+  let start = messages.length
+  while (start > 0 && messages[start - 1].role === "user" && isToolResultOnly(messages[start - 1])) start--
+  return toolResultsOf(messages.slice(start))
 }
 
 export function sessionKeyOf(headers: Headers, parsed: ParsedRequest): { key: string; derived: boolean } {
   const explicit =
     headers.get("x-devin-acp-session") ||
     headers.get("x-magpie-session") ||
-    (parsed as { metadata?: { session_id?: unknown } }).metadata?.session_id
+    parsed.metadata?.session_id
   if (typeof explicit === "string" && explicit) return { key: explicit, derived: false }
   const first = parsed.messages.find((m) => m.role === "user")
   const hash = createHash("sha256")
@@ -67,8 +79,8 @@ function systemBlock(system: string): unknown[] {
 }
 
 /** The caller's system prompt leads only the first prompt of a session; later turns already carry it. */
-function freshBlocks(parsed: ParsedRequest, message: Message): unknown[] {
-  return [...systemBlock(systemOf(parsed)), ...toAcpBlocks(message)]
+function freshBlocks(parsed: ParsedRequest, message: Message, images?: Map<string, ResolvedImage>): unknown[] {
+  return [...systemBlock(systemOf(parsed)), ...toAcpBlocks(message, images)]
 }
 
 function rebuildBlocks(parsed: ParsedRequest): unknown[] {
@@ -78,24 +90,50 @@ function rebuildBlocks(parsed: ParsedRequest): unknown[] {
   return splitBlocks(text).map((t) => ({ type: "text", text: t }))
 }
 
-export function decideAction(session: Session, parsed: ParsedRequest, ctx: { toolHash: string; turn?: Turn }): Action {
+/**
+ * How a request continues a parked turn, if it does: a resume with the still
+ * pending results, or a duplicate when every result was consumed already.
+ * Only a parked turn can be continued; anything else is undefined.
+ */
+function continuationOf(
+  parsed: ParsedRequest,
+  turn: Turn | undefined,
+): Extract<Action, { kind: "resume" | "duplicate" }> | undefined {
+  if (!turn?.parked) return undefined
+  const results = trailingToolResults(parsed.messages)
+  if (results.length === 0) return undefined
+  // Results of earlier rounds that this turn already consumed may still sit
+  // in the trailing run; only the ones still pending are new.
+  const fresh = results.filter((r) => turn.pending.has(r.id))
+  if (fresh.length > 0) return { kind: "resume", results: fresh }
+  // No id is pending: a retried or duplicated post. The parked turn belongs
+  // to a newer round and must not be disturbed.
+  return { kind: "duplicate" }
+}
+
+export function decideAction(
+  session: Session,
+  parsed: ParsedRequest,
+  ctx: { toolHash: string; turn?: Turn; images?: Map<string, ResolvedImage> },
+): Action {
+  const continuation = continuationOf(parsed, ctx.turn)
+  if (continuation) return continuation
   const { messages } = parsed
   const last = messages[messages.length - 1]
-  if (ctx.turn && last) {
-    const results = toolResultsOf([last])
-    if (results.length > 0 && results.every((r) => ctx.turn!.pending.has(r.id))) return { kind: "resume", results }
-  }
   const idx = lastUserIndex(messages)
   if (
     idx >= 0 &&
-    !isToolResultMessage(last) &&
+    !isToolResultOnly(last) &&
     session.model === parsed.model &&
     session.toolHash === ctx.toolHash &&
     !session.needsReplay &&
     historyMatches(session, parsed, idx)
   ) {
     const fresh = session.historyHash === ""
-    return { kind: "new_turn", blocks: fresh ? freshBlocks(parsed, messages[idx]) : toAcpBlocks(messages[idx]) }
+    return {
+      kind: "new_turn",
+      blocks: fresh ? freshBlocks(parsed, messages[idx], ctx.images) : toAcpBlocks(messages[idx], ctx.images),
+    }
   }
   return { kind: "rebuild", blocks: rebuildBlocks(parsed) }
 }
@@ -267,6 +305,13 @@ export function buildFetch(deps: {
       void segment.then(() => signal.removeEventListener("abort", onAbort))
     }
 
+    function duplicate(): Started {
+      const encoder = createStreamEncoder({ model: parsed.model, stream, thinking: false, internalTools: false })
+      encoder.events.text(DUPLICATE_TOOL_RESULT)
+      encoder.events.end("end_turn")
+      return { response: encoder.response(), settled: Promise.resolve() }
+    }
+
     function resume(session: Session, turn: Turn, results: ToolResult[]): Promise<Started> {
       const s = sink(session)
       s.bind(turn)
@@ -279,14 +324,22 @@ export function buildFetch(deps: {
     async function exec(initial: Session): Promise<Started> {
       let session = initial
       let turn = activeTurn(session)
-      let action = decideAction(session, parsed, { toolHash, turn })
-      if (action.kind === "resume") return resume(session, turn!, action.results)
+      const continuation = continuationOf(parsed, turn)
+      if (continuation?.kind === "resume") return resume(session, turn!, continuation.results)
+      if (continuation?.kind === "duplicate") return duplicate()
 
-      // A parked, aborted or timed-out turn that is not being resumed: cancel
-      // it, fail its pending tool calls, and wait until its prompt has really
-      // returned so two prompts never run on one ACP session at once.
+      // Download URL images before touching any live turn: a bad image is a
+      // 400 for this request and must not cost the parked turn its state.
+      const idx = lastUserIndex(parsed.messages)
+      const images = await resolveImages(idx >= 0 ? parsed.messages[idx] : undefined)
+
+      // A parked, aborted or timed-out turn that is not being resumed: wait
+      // until its prompt has really returned so two prompts never run on one
+      // ACP session at once. Only a new user message cancels it (failing its
+      // pending tool calls); a tool-result-only request for unknown ids does
+      // not, and falls through to the rebuild path below.
       if (turn) {
-        turn.cancel()
+        if (!isToolResultOnly(parsed.messages.at(-1))) turn.cancel()
         const returned = await settlesWithin(turn.finished, cancelWaitMs)
         turn = undefined
         if (!returned) session = await replace()
@@ -299,14 +352,13 @@ export function buildFetch(deps: {
           session = await replace()
         }
       }
-      action = decideAction(session, parsed, { toolHash })
-      let blocks = action.kind === "resume" ? [] : action.blocks
+      const action = decideAction(session, parsed, { toolHash, images })
+      let blocks = action.kind === "new_turn" || action.kind === "rebuild" ? action.blocks : []
       if (action.kind === "rebuild" && (session.historyHash !== "" || session.needsReplay)) {
-        const idx = lastUserIndex(parsed.messages)
         const mismatch = idx >= 0 && !historyMatches(session, parsed, idx)
-        const cleanable = derived && mismatch && !session.needsReplay && !isToolResultMessage(parsed.messages.at(-1))
+        const cleanable = derived && mismatch && !session.needsReplay && !isToolResultOnly(parsed.messages.at(-1))
         session = await replace()
-        if (cleanable) blocks = freshBlocks(parsed, parsed.messages[idx])
+        if (cleanable) blocks = freshBlocks(parsed, parsed.messages[idx], images)
       }
       session.needsReplay = false
 
@@ -319,8 +371,7 @@ export function buildFetch(deps: {
     }
 
     const session = await acquire()
-    const parked = activeTurn(session)
-    if (parked && decideAction(session, parsed, { toolHash, turn: parked }).kind === "resume") {
+    if (continuationOf(parsed, activeTurn(session))) {
       // Tool-result continuations bypass the queue: they must reach the parked turn at once.
       const r = await exec(session)
       return r.response

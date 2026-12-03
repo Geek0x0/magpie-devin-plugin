@@ -68,4 +68,13 @@ describe("replay", () => {
   it("splits an oversized prompt into blocks", () => {
     expect(splitBlocks("x".repeat(200_000)).length).toBe(2);
   });
+
+  it("hashes a mixed text + tool_result user message by its text", () => {
+    const mixed: Message = { role: "user", content: [{ type: "text", text: "MIXED" }, { type: "tool_result", tool_use_id: "x", content: "R" }] };
+    const pure: Message = { role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "R" }] };
+    expect(historyHashOf([mixed], "")).toBe(historyHashOf([{ role: "user", content: "MIXED" }], ""));
+    expect(historyHashOf([mixed], "")).not.toBe(historyHashOf([], ""));
+    expect(historyHashOf([pure], "")).toBe(historyHashOf([], ""));
+    expect(buildPreamble([mixed])).toContain("[user] MIXED");
+  });
 });

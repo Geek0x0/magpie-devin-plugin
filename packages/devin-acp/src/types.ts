@@ -84,6 +84,16 @@ export type ContentBlock =
 export type Message = { role: "user" | "assistant"; content: string | ContentBlock[] };
 
 /**
+ * True for a message made only of tool_result blocks (at least one). A mixed
+ * message that also carries text or images is a real user turn; dispatch and
+ * replay must agree on this, so both use this one definition.
+ */
+export function isToolResultOnly(message: Message | undefined): boolean {
+  if (!message || !Array.isArray(message.content) || message.content.length === 0) return false;
+  return message.content.every((block) => block?.type === "tool_result");
+}
+
+/**
  * Locked parsed-request shape produced from an incoming prompt and consumed
  * by the Anthropic encoder (Task 2+). `system` and `thinking` are absent when
  * the caller did not supply them; `stream` mirrors the caller's intent, and
@@ -97,4 +107,6 @@ export type ParsedRequest = {
   stream?: boolean;
   thinking?: { type: "enabled"; budget_tokens: number } | { type: "disabled" };
   maxTokens?: number;
+  /** Anthropic request metadata; only a string `session_id` is kept. */
+  metadata?: { session_id?: string };
 };

@@ -45,7 +45,7 @@ Internal Devin tools (exec/read/write) are never sent as `tool_use`; they appear
 
 - The model catalog is the live session's selectable set, not the full 791-row catalog.
 - No account-level quota.
-- No image upload beyond inline base64.
+- Images: inline base64, or an http(s) URL the plugin downloads (png/jpeg/gif/webp, up to 10 MiB, 15s timeout); a URL that fails returns 400.
 
 ## License
 

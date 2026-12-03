@@ -148,4 +148,16 @@ describe("anthropic encoder", () => {
     expect(raw).not.toContain("message_delta");
     expect(raw).not.toContain("message_stop");
   });
+  it("copies a string metadata.session_id and nothing else", () => {
+    expect(parseRequest({ metadata: { session_id: "abc", user_id: "u" } }).metadata).toEqual({ session_id: "abc" });
+    expect(parseRequest({ metadata: { session_id: 5 } }).metadata).toBeUndefined();
+    expect(parseRequest({ metadata: "x" }).metadata).toBeUndefined();
+  });
+  it("refuses a URL image that was not downloaded instead of dropping it", () => {
+    const msg = { role: "user" as const, content: [{ type: "image" as const, source: { type: "url" as const, url: "http://x/a.png" } }] };
+    expect(() => toAcpBlocks(msg)).toThrow(/http:\/\/x\/a\.png/);
+    expect(toAcpBlocks(msg, new Map([["http://x/a.png", { mimeType: "image/png", data: "QQ==" }]]))).toEqual([
+      { type: "image", mimeType: "image/png", data: "QQ==" },
+    ]);
+  });
 });
