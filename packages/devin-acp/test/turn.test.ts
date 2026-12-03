@@ -195,6 +195,48 @@ describe("turn state machine", () => {
     expect(ev.ends).toEqual(["end_turn", "end_turn"]);
   });
 
+  it("delivers a tool call that arrives while the turn is parked", async () => {
+    process.env.DEVIN_ACP_SCENARIO = JSON.stringify({
+      steps: [
+        {
+          type: "parallelToolCalls",
+          calls: [
+            { name: "a", input: {} },
+            { name: "b", input: {}, delayMs: 150 },
+          ],
+        },
+        { type: "text", text: "after-both" },
+      ],
+    });
+    ev = recorder();
+    const session = await acquireSession();
+    const t = startTurn(session, [{ type: "text", text: "hi" }], ev, { batchMs: 10 });
+    await t.done;
+    expect(ev.toolUses.map((c) => c.name)).toEqual(["a"]);
+    expect(t.parked).toBe(true);
+    await waitFor(() => t.pending.size === 2);
+    // Let the late call's batch window pass while still parked.
+    await sleep(60);
+    expect(ev.toolUses.map((c) => c.name)).toEqual(["a"]);
+
+    const second = recorder();
+    const a = ev.toolUses[0].bridgeCallId;
+    expect(t.resolveToolResult(a, "A", false, second)).toBe(true);
+    await waitFor(() => second.ends.length === 1);
+    expect(second.toolUses.map((c) => c.name)).toEqual(["b"]);
+    expect(second.ends).toEqual(["end_turn"]);
+    expect(t.parked).toBe(true);
+
+    const third = recorder();
+    expect(t.resolveToolResult(second.toolUses[0].bridgeCallId, "B", false, third)).toBe(true);
+    await waitFor(() => third.ends.length === 1);
+    expect(third.texts).toContain("after-both");
+    expect(third.ends).toEqual(["end_turn"]);
+    expect(ev.ends).toEqual(["end_turn"]);
+    expect(t.pending.size).toBe(0);
+    expect(trace().cancels).toEqual([]);
+  });
+
   it("does not time out a parked turn", async () => {
     const t = await startWithOneTool({ turnTimeoutMs: 50 });
     await t.done;

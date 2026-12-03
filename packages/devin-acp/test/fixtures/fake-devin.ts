@@ -28,6 +28,7 @@ type Step =
       cachedRead?: number;
       cachedWrite?: number;
     }
+  | { type: "parallelToolCalls"; calls: Array<{ name: string; input: unknown; delayMs?: number }> }
   | { type: "cancel" };
 
 type AcpStopReason = "end_turn" | "max_tokens" | "cancelled" | "refusal";
@@ -325,6 +326,25 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
           status: "completed",
           content: [{ type: "content", content: { type: "text", text: contentText } }],
         });
+      } else if (step.type === "parallelToolCalls") {
+        // Issue every call concurrently (each after its own delay) and wait
+        // for all of them, like an agent that runs tools in parallel.
+        const client = getMcpClient();
+        if (client) {
+          try {
+            await Promise.all(
+              step.calls.map(async (c) => {
+                if (c.delayMs) await new Promise((r) => setTimeout(r, c.delayMs));
+                writeTraceEvent((t) => t.toolCalls.push({ name: c.name, input: c.input }));
+                return client.call(c.name, c.input);
+              }),
+            );
+          } catch (err) {
+            mcpErrored = true;
+            replyError(id, -32603, `mcp tool call failed: ${String((err as Error)?.message ?? err)}`);
+            return;
+          }
+        }
       } else if (step.type === "usage") {
         notify("session/update", {
           sessionId,

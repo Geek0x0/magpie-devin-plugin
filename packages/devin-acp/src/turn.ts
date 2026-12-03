@@ -215,6 +215,9 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
       batchTimer = null;
     }
     if (batch.length === 0) return;
+    // Parked with the segment already delivered: there is no consumer for
+    // these calls until the resume installs the next sink, which flushes them.
+    if (parked && segmentEnded && !settled) return;
     if (settled) {
       // The prompt already ended: emit the batched tool uses but never park —
       // a parked session would pin the process against idle eviction forever.
@@ -233,6 +236,8 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
     if (!pending.has(id)) return;
     pending.delete(id);
     batchIds.delete(id);
+    const held = batch.findIndex((c) => c.bridgeCallId === id);
+    if (held >= 0) batch.splice(held, 1);
     session.bridge.resolve(id, "tool timed out", true);
     // The turn must not keep running unwatched: cancel it and force the next
     // request down the replay path instead of trusting the half-finished
@@ -383,6 +388,7 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   // handler the pool installed at acquire time for the duration of the turn.
   session.bridge.setOnCall((call: BridgeCall) => {
     if (settled) return;
+    // Every call arriving while parked is held in the batch until resume.
     pending.set(call.bridgeCallId, call);
     batchIds.add(call.bridgeCallId);
     batch.push(call);
@@ -413,6 +419,9 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
       if (parked) {
         if (nextEv) sink = nextEv;
         unpark({ resume: true });
+        // Calls that arrived while parked are delivered on the resumed
+        // segment, which parks again for their results.
+        if (batch.length > 0) park();
       }
       return ok;
     },
