@@ -1,109 +1,52 @@
 # @magpie-community/opencode-devin-acp
 
-Devin as an **ACP (Agent Client Protocol) agent** in OpenCode and
-[magpie](https://usemagpie.ai), rather than a model called over Windsurf's
-API. This runs the real `devin acp` process and speaks ACP's stdio
-JSON-RPC to it, so the agentic loop, tool use and model routing all happen
-inside Devin's own CLI — the same code path as `devin` and `devin -p`.
-Provider id: `devin-acp`.
+通过 ACP（Agent Client Protocol）接入本机 Devin CLI。插件运行真实的 `devin acp` 进程，Agent 循环、工具调用与模型路由都在 Devin 自己的 CLI 内完成。Provider id：`devin-acp`。
 
-This is a different integration from
-[`@magpie-community/opencode-devin-auth`](../devin): that package calls
-Windsurf's `GetChatMessage` RPC directly and exposes Devin's models as
-plain chat-completions/Anthropic models with magpie doing the tool-calling
-loop. This package instead drives Devin's own CLI as a subprocess and lets
-it run its own loop, as `agy-cli` does for the Antigravity CLI (`agy`). The
-two packages serve different needs and are meant to coexist.
+仅支持 [magpie](https://usemagpie.ai)，没有 OpenCode 2.x 入口。
 
-## Requirements
+## 前置条件
 
-- The `devin` CLI installed and on `PATH` (or set `DEVIN_ACP_CLI_PATH` to
-  its full path), version 3000.16 or newer (the version this was built
-  and tested against; `devin acp` support may exist earlier).
-- Signed in already: `devin auth login`. `devin acp` reads the CLI's own
-  stored credentials (`credentials.toml`) directly — this plugin never
-  carries a token itself, so there is nothing to sign in to separately.
-  The plugin's `auth.loader` just checks `devin auth status` and reports a
-  clear error if nobody is signed in.
+- 已安装 `devin` CLI 并在 `PATH` 中（或设置 `DEVIN_ACP_CLI_PATH`）。
+- 先执行 `devin auth login`。插件只检测登录状态；未登录或过期时返回 401 并带 `X-Magpie-Sign-In: expired`。
+- Linux 需要 `bwrap`（bubblewrap），macOS 使用 seatbelt。
 
-## What it does
+## 运行方式
 
-- **Models**: the list is read live from a throwaway ACP session's
-  `session/new` response (`configOptions`'s `model` option), not a
-  hardcoded table — so it always matches what the signed-in account can
-  actually select, refreshed every 5 minutes.
-- **Sessions**: one `devin acp --process-model daemon` session per calling
-  conversation (keyed by `x-magpie-session` when the caller sends it, else
-  a fresh ACP session every request). `--process-model daemon` means the
-  real agent process is Devin's own shared background daemon
-  (`devin daemon run --for-client`), not a process this plugin starts and
-  stops per call. Each session is pinned to ACP's `bypass` mode so a tool
-  call never blocks on a permission prompt this plugin has no way to
-  surface yet.
-- **Translation**: an incoming Anthropic Messages request becomes one
-  `session/prompt` call; the ACP `session/update` notification stream
-  (`agent_message_chunk`, `tool_call`, `tool_call_update`, `usage_update`)
-  is translated live into Anthropic-shaped `content_block_*` events, then
-  assembled into either a full Messages response or a Server-Sent-Events
-  stream, matching whichever the caller asked for.
+- 只支持 in-process（`--process-model in-process`），不使用 daemon，也不使用 `session/load`。
+- 默认开启 `--sandbox`。沙箱不可用（例如缺少 `bwrap`）时返回 503，绝不会静默降级为无沙箱。
+- 状态目录：`$XDG_CACHE_HOME/magpie/devin-acp`（缺省 `~/.cache/magpie/devin-acp`），绝不写入项目目录。
 
-## Current scope (v0)
+## 选项
 
-This first version is **autonomous and display-only**: Devin runs its own
-built-in tools (shell, file read/write) against a private temporary
-working directory created for the session. Tool activity is narrated back
-to the caller as `tool_use`/`tool_result` content blocks so it is visible
-in the conversation, but the caller's own tools are never invoked — Devin
-never actually touches the files the caller's own client has open, and
-the caller never executes anything on Devin's behalf.
+键名均为小写。
 
-This matches what a live test observed: with `session/new`'s `mcpServers`
-left empty, Devin's `exec` tool completes entirely inside the ACP server
-process — nothing is dispatched back to the client, and no
-`session/request_permission` round-trip happens in `bypass` mode.
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `bypass` | `true` | 自动批准 Devin 的权限请求 |
+| `thinking` | `true` | 输出 thinking 内容 |
+| `internal-tools` | `true` | 在 thinking 中显示 Devin 内部工具（exec/read/write） |
+| `sandbox` | `true` | 使用 `--sandbox` 启动 Devin |
 
-## Planned next step: a real MCP bridge
+Devin 内部工具（exec/read/write）永远不会以 `tool_use` 下发；只有在 `thinking` 与 `internal-tools` 同时开启时，才作为 thinking 行出现。不开 thinking 时看不到内部工具。
 
-ACP's `session/new` (and `session/load`/`session/resume`) accept an
-`mcpServers` list of local MCP servers for the agent to connect to — this
-is the standard way ACP clients (Zed, Claude Code) hand their own tools to
-an agent, and it is not an Antigravity-specific workaround the way
-`agy-cli`'s `nc`-based loopback bridge is. The planned follow-up:
+## 环境变量
 
-1. Start a small stdio MCP server inside this plugin, generated per request
-   from the caller's declared Anthropic `tools`.
-2. Pass it to Devin via `session/new`'s `mcpServers`.
-3. Devin then calls the caller's own tools through MCP instead of (or
-   alongside) its built-in ones, and results round-trip through this
-   plugin back to the real client — matching how every other magpie
-   provider's tool-calling already works.
+- `DEVIN_ACP_CLI_PATH`：`devin` 可执行文件路径。
+- `DEVIN_ACP_MAX_SESSIONS`：同时保留的最大会话数。
+- `DEVIN_ACP_STATE_DIR`：覆盖状态目录。
 
-Once that lands, file edits and shell commands can be the caller's own,
-rather than happening in a throwaway directory this plugin owns.
+## 行为说明
 
-## Not yet implemented
+- 工具调用会挂起当前 turn，最长 30 分钟；参数相同的并行调用是安全的。
+- usage 卡片显示套餐/用户信息和最近一次会话的上下文窗口。Devin 不提供账号级额度，因此没有额度数据。
+- 团队级 MCP 服务器会在 `devin acp` 内自动加载，插件无法禁用。
 
-- `fs/read_text_file` / `fs/write_text_file` (ACP's agent → client file
-  bridge): declared as unsupported for now. Could be wired up as a
-  lighter-weight alternative/complement to the full MCP bridge.
-- `--cloud` (relay to Devin Cloud's ACP WebSocket instead of a local
-  agent): not exposed yet; a plausible option to add as a second provider
-  id or a per-request setting later.
-- Hosted web search batching, video/audio/PDF attachments, install/version
-  management: skipped deliberately — these solve problems specific to
-  `agy-cli`'s situation (installing and updating a large local binary,
-  Antigravity's own feature set) that mostly don't apply to a CLI the user
-  already has installed and keeps up to date themselves.
-- Session persistence across a magpie/OpenCode restart via `session/load`:
-  the session pool is in-memory only for now; a restart loses the mapping
-  from conversation id to Devin session id (though the underlying daemon
-  session itself may still be alive and reachable by `sessionId` if that
-  id were persisted).
+## 已知限制
 
-## Configuration
+- 模型目录是当前会话可选的模型集合，不是 791 行的完整目录。
+- 没有账号级额度。
+- 图片只支持内联 base64，不支持其他上传方式。
 
-`magpie.options` in `package.json` (or the plugin's row on magpie's
-Plugins page): `processModel` (`"daemon"` or `"in-process"`, default
-`"daemon"`) and `sessionMode` (an ACP mode id, default `"bypass"`).
-`DEVIN_ACP_CLI_PATH` overrides the CLI binary path directly via the
-environment, for both OpenCode and magpie.
+## 许可
+
+MIT。ACP 传输与模型目录模块移植自 `opencode-devin-plugin`，见 `NOTICE`。

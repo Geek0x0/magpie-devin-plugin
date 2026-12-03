@@ -1,0 +1,52 @@
+# @magpie-community/opencode-devin-acp
+
+Use the local Devin CLI through ACP (Agent Client Protocol). The plugin runs the real `devin acp` process; the agent loop, tool use and model routing all happen inside Devin's own CLI. Provider id: `devin-acp`.
+
+[magpie](https://usemagpie.ai) only; there is no OpenCode 2.x entry.
+
+## Prerequisites
+
+- The `devin` CLI installed and on `PATH` (or set `DEVIN_ACP_CLI_PATH`).
+- Run `devin auth login` first. The plugin only detects login state; when signed out or expired it returns 401 with `X-Magpie-Sign-In: expired`.
+- `bwrap` (bubblewrap) on Linux; seatbelt on macOS.
+
+## How it runs
+
+- In-process only (`--process-model in-process`). No daemon, no `session/load`.
+- `--sandbox` is on by default. If the sandbox is unavailable (e.g. `bwrap` missing) the plugin returns 503; it never silently degrades to unsandboxed.
+- State lives in `$XDG_CACHE_HOME/magpie/devin-acp` (default `~/.cache/magpie/devin-acp`), never in the project directory.
+
+## Options
+
+Keys are lowercase.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `bypass` | `true` | Auto-approve Devin permission requests |
+| `thinking` | `true` | Emit thinking content |
+| `internal-tools` | `true` | Show Devin's internal tools (exec/read/write) in thinking |
+| `sandbox` | `true` | Launch Devin with `--sandbox` |
+
+Internal Devin tools (exec/read/write) are never sent as `tool_use`; they appear only as thinking lines when both `thinking` and `internal-tools` are on. With thinking off you cannot see internal tools.
+
+## Environment variables
+
+- `DEVIN_ACP_CLI_PATH`: path to the `devin` executable.
+- `DEVIN_ACP_MAX_SESSIONS`: maximum number of sessions kept alive.
+- `DEVIN_ACP_STATE_DIR`: override the state directory.
+
+## Behaviour notes
+
+- A tool call parks the turn for up to 30 minutes; parallel calls with identical arguments are safe.
+- The usage card shows plan/user plus the most recent session's context window. Devin exposes no account-level quota, so none is shown.
+- Team-level MCP servers auto-load inside `devin acp` and cannot be disabled by the plugin.
+
+## Known limitations
+
+- The model catalog is the live session's selectable set, not the full 791-row catalog.
+- No account-level quota.
+- No image upload beyond inline base64.
+
+## License
+
+MIT. The ACP transport and model catalog modules are ported from `opencode-devin-plugin`; see `NOTICE`.

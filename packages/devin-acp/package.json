@@ -9,8 +9,7 @@
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/magpie-community/plugins.git", "directory": "packages/devin-acp" },
   "scripts": {
-    "test": "vitest run",
-    "check": "bun scripts/check.mjs devin-acp"
+    "test": "vitest run"
   },
   "devDependencies": {
     "vitest": "^3",

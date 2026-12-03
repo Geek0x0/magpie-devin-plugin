@@ -507,8 +507,9 @@ replay 格式起一个新 turn —— 把历史（含这次的工具结果）作
        └─ 失败/超时 → 返回 config 里的静态快照，并打 Symbol.for("magpie.fellBack")
 ```
 
-`models.json` 存在 magpie 给的 `input.directory`（"magpie 的配置目录，一个放文件的地方"），
-不硬编码 `~/.cache`。
+`models.json` 不能放在 `input.directory`：已验证宿主设置 `directory = process.cwd()`，即用户的项目目录，
+往里写会污染项目。插件状态统一放在 `$XDG_CACHE_HOME/magpie/devin-acp`（缺省 `~/.cache/magpie/devin-acp`），
+可用 `DEVIN_ACP_STATE_DIR` 覆盖。
 
 ### 8.3 映射成 OpenCode Model（`provider.models` 的形状）
 
@@ -682,7 +683,7 @@ think → 内部工具 → 再 think，两类块会交替到达同一条流里�
 
 ## 12. 隔离与安全
 
-- cwd = `<state>/ws/<hash>`，每次新建；会话 evict 时删除。
+- cwd = `<state>/ws/<hash>`（`<state>` 同上，即 `$XDG_CACHE_HOME/magpie/devin-acp`，不在项目目录内），每次新建；会话 evict 时删除。
 - 不传 `--add-dir`，不读项目真实路径。真实工作通过桥接工具完成。
 - **`--sandbox` 默认开启**（全局参数，写作 `devin --sandbox acp ...`）。这一条不是可选项：
   在 `bypass` 模式下 `Exec(...)` 会被自动批准，而 exec 默认以用户完整权限在系统任意位置执行 ——

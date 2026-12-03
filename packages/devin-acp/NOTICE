@@ -1,0 +1,9 @@
+@magpie-community/opencode-devin-acp
+
+The ACP transport (src/acp/rpc.ts, src/acp/client.ts), the model catalog
+handling and the fake-devin test fixture are ported from
+opencode-devin-plugin.
+
+opencode-devin-plugin
+Copyright (c) 2026 Kody
+Licensed under the MIT License.

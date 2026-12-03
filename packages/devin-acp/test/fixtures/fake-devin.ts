@@ -42,7 +42,7 @@ type Scenario = {
 
 type McpServerSpec = { name: string; command: string; args: string[] } & Record<string, unknown>;
 
-const TRACE_PATH = process.env.DEVIN_ACP_TRACE;
+const TRACE_PATH: string = process.env.DEVIN_ACP_TRACE ?? "";
 if (!TRACE_PATH) {
   process.stderr.write("fake-devin: DEVIN_ACP_TRACE is required\n");
   process.exit(1);
@@ -257,7 +257,7 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
   const session = sessions.get(sessionId);
   writeTraceEvent((t) => t.prompts.push(params));
 
-  let mcpClient: McpClient | null = null;
+  let mcpClient = null as McpClient | null;
   const getMcpClient = (): McpClient | null => {
     if (mcpClient) return mcpClient;
     const spec = session?.mcpServers?.[0];
