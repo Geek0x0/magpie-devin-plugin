@@ -131,6 +131,7 @@ const sessions = new Map<string, Session>();
 let nextSessionId = 1;
 
 const modelOptions = scenario.models && scenario.models.length > 0 ? scenario.models : ["adaptive"];
+const imageCapableModels = new Set(scenario.images ?? []);
 
 function buildConfigOptions(currentModel: string): unknown[] {
   return [
@@ -151,7 +152,11 @@ function buildConfigOptions(currentModel: string): unknown[] {
       name: "Model",
       type: "select",
       currentValue: currentModel,
-      options: modelOptions.map((value) => ({ value, name: value })),
+      options: modelOptions.map((value) => ({
+        value,
+        name: value,
+        _meta: { "cognition.ai/supportsImages": imageCapableModels.has(value) },
+      })),
     },
     {
       id: "thought_level",
@@ -252,6 +257,7 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
     return mcpClient;
   };
 
+  let mcpErrored = false;
   try {
     for (const step of scenario.steps) {
       if (session?.cancelled) break;
@@ -281,7 +287,20 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
         const client = getMcpClient();
         let contentText = "";
         if (client) {
-          const result = await client.call(step.name, step.input);
+          // A rejection here (MCP JSON-RPC error, or the child dying) must
+          // answer the pending session/prompt with a JSON-RPC error instead
+          // of letting it escape as an unhandled rejection or hanging the
+          // client forever. A deliberately unresponsive bridge (no message
+          // at all) is a different case -- that await simply never resolves
+          // and this step, and the whole prompt, correctly keeps waiting.
+          let result: { text: string; isError: boolean };
+          try {
+            result = await client.call(step.name, step.input);
+          } catch (err) {
+            mcpErrored = true;
+            replyError(id, -32603, `mcp tool call failed: ${String((err as Error)?.message ?? err)}`);
+            return;
+          }
           contentText = result.text;
         }
         notify("session/update", {
@@ -301,6 +320,7 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, scenario.hold));
     }
 
+    if (mcpErrored) return;
     const stopReason: AcpStopReason = session?.cancelled ? "cancelled" : scenario.stopReason ?? "end_turn";
     reply(id, { stopReason });
   } finally {
@@ -357,18 +377,18 @@ async function handleLine(line: string): Promise<void> {
         ],
       },
       configOptions,
-      _meta: { "cognition.ai/supportsImages": Boolean(scenario.images && scenario.images.length > 0) },
     });
     return;
   }
 
   if (method === "session/set_config_option") {
     const value = message.params?.value;
-    if (message.params?.id === "model" && !modelOptions.includes(value)) {
+    const configId = message.params?.configId;
+    if (configId === "model" && !modelOptions.includes(value)) {
       replyError(message.id, -32602, `unknown model: ${String(value)}`);
       return;
     }
-    const configOptions = buildConfigOptions(message.params?.id === "model" ? value : modelOptions[0]);
+    const configOptions = buildConfigOptions(configId === "model" ? value : modelOptions[0]);
     writeTraceEvent((t) => t.configOptions.push(configOptions));
     reply(message.id, { configOptions });
     return;

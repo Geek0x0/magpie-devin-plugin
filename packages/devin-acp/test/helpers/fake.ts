@@ -79,8 +79,14 @@ export function runFakeDevin(scenario: Scenario, args: string[] = []): FakeDevin
             const p = pending.get(Number(msg.id));
             if (p) {
               pending.delete(Number(msg.id));
-              if (msg.error) p.reject(new Error(String(msg.error.message ?? "fake-devin error")));
-              else p.resolve(msg.result);
+              if (msg.error) {
+                const err = new Error(String(msg.error.message ?? "fake-devin error")) as Error & { code?: number; data?: unknown };
+                err.code = msg.error.code;
+                err.data = msg.error.data;
+                p.reject(err);
+              } else {
+                p.resolve(msg.result);
+              }
             }
           }
           // server->client requests/notifications are not consumed by this
