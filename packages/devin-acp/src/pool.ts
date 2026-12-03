@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { AcpClient } from "./acp/client.ts";
 import { AcpRpc } from "./acp/rpc.ts";
 import { McpBridge, toolHashOf, type BridgeCall, type BridgeTool } from "./bridge.ts";
-import type { SessionMode } from "./types.ts";
+import type { PermissionOutcome, SessionMode } from "./types.ts";
 
 /** Locked constants: pool sizing, idle TTL, and the sweep cadence. */
 export const IDLE_MS = 600_000;
@@ -96,13 +96,13 @@ function ensureModuleCleanup(): void {
  */
 async function permissionReply(request: {
   options: Array<{ optionId: string; kind: string }>;
-}): Promise<unknown> {
+}): Promise<PermissionOutcome> {
   for (const option of request.options ?? []) {
     if (typeof option?.kind === "string" && option.kind.startsWith("allow") && typeof option.optionId === "string") {
-      return { outcome: { outcome: "selected", optionId: option.optionId } };
+      return { outcome: "selected", optionId: option.optionId };
     }
   }
-  return { outcome: { outcome: "cancelled" } };
+  return { outcome: "cancelled" };
 }
 
 /**

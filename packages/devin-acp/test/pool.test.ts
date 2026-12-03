@@ -163,6 +163,7 @@ describe("Pool", () => {
         { optionId: "yes", kind: "allow_once" },
       ],
     });
-    expect(out).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+    // Flat PermissionOutcome — the AcpClient adds the wire envelope itself.
+    expect(out).toEqual({ outcome: "selected", optionId: "yes" });
   });
 });
