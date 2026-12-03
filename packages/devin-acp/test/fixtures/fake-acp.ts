@@ -174,8 +174,12 @@ const cases: Record<string, CaseHandler> = {
   askReadFile: async (params, ctx) => {
     const method = typeof params?.method === "string" ? params.method : "fs/readTextFile";
     const { method: _ignored, ...readParams } = params ?? {};
-    const answer = await ctx.request(method, readParams);
-    ctx.reply({ answer });
+    try {
+      const answer = await ctx.request(method, readParams);
+      ctx.reply({ answer });
+    } catch (err) {
+      ctx.reply({ code: (err as Error & { code?: number }).code });
+    }
   },
 
   /** Asks the client to write a file; the client is expected to answer -32601. */

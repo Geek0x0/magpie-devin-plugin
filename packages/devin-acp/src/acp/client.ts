@@ -86,8 +86,6 @@ function toStopReason(value: unknown): AcpStopReason {
 export class AcpClient {
   private readonly rpc: AcpRpc;
   private readonly cwd: string;
-  /** Mode applied to every session this client creates; explicit `newSession({mode})` wins. */
-  private readonly sessionMode: SessionMode | undefined;
 
   private permissionHandler: ((request: PermissionRequest) => Promise<PermissionOutcome>) | null = null;
 
@@ -96,10 +94,9 @@ export class AcpClient {
   /** `sessionId -> toolCallId -> tool_call` enrichment data. */
   private readonly toolCalls = new Map<string, Map<string, ToolCallInfo>>();
 
-  constructor(rpc: AcpRpc, cfg: { cwd: string; sessionMode?: SessionMode }) {
+  constructor(rpc: AcpRpc, cfg: { cwd: string }) {
     this.rpc = rpc;
     this.cwd = cfg.cwd;
-    this.sessionMode = cfg.sessionMode;
     rpc.onNotification((method, params) => this.handleNotification(method, params));
     rpc.onRequest((method, params) => this.handleInboundRequest(method, params));
   }
@@ -134,7 +131,7 @@ export class AcpClient {
     let configOptions = asConfigOptions(result?.configOptions);
     const modes = result?.modes;
 
-    const mode = opts?.mode ?? this.sessionMode;
+    const mode = opts?.mode;
     if (mode !== undefined && mode !== DEFAULT_SESSION_MODE) {
       configOptions = await this.setConfigOption(sessionId, "mode", mode);
     }

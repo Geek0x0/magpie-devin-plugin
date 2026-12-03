@@ -1,7 +1,4 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { AcpClient, type AcpUsage } from "../../src/acp/client.ts";
@@ -12,7 +9,6 @@ const FIXTURE = fileURLToPath(new URL("../fixtures/fake-acp.ts", import.meta.url
 const CWD = "/tmp/acp-client-cwd";
 
 const openRpcs: AcpRpc[] = [];
-const tempDirs: string[] = [];
 
 type RequestRecord = { method: string; params: any };
 
@@ -41,19 +37,9 @@ function methodParams(requests: RequestRecord[], method: string): any[] {
   return requests.filter((entry) => entry.method === method).map((entry) => entry.params);
 }
 
-async function tempFile(content: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "acp-client-"));
-  tempDirs.push(dir);
-  const path = join(dir, "sample.txt");
-  await writeFile(path, content, "utf8");
-  return path;
-}
-
 afterEach(async () => {
   await Promise.all(openRpcs.map((rpc) => rpc.close()));
   openRpcs.length = 0;
-  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
-  tempDirs.length = 0;
 });
 
 describe("AcpClient.initialize", () => {
@@ -261,6 +247,25 @@ describe("AcpClient.cancel", () => {
 });
 
 describe("AcpClient inbound requests", () => {
+  it("answers fs/readTextFile with JSON-RPC -32601", async () => {
+    const { rpc } = createClient();
+
+    const result = await rpc.request<{ code: number }>("askReadFile", { path: "/tmp/example.txt" });
+
+    expect(result.code).toBe(-32601);
+  });
+
+  it("answers the ACP snake_case fs/read_text_file spelling with JSON-RPC -32601 as well", async () => {
+    const { rpc } = createClient();
+
+    const result = await rpc.request<{ code: number }>("askReadFile", {
+      method: "fs/read_text_file",
+      path: "/tmp/example.txt",
+    });
+
+    expect(result.code).toBe(-32601);
+  });
+
   it("answers unknown client methods with JSON-RPC -32601", async () => {
     const { rpc } = createClient();
 
