@@ -1,12 +1,25 @@
 // devin-acp: magpie entry. All logic lives in ./src/contract.ts.
+import { cliPath, readAuthStatus } from "./src/cli.ts"
 import { _internal as contract, BASE_URL, buildHooks, PROVIDER_ID, type PluginInput, type PluginOptions } from "./src/contract.ts"
+import { buildFetch } from "./src/dispatch.ts"
+import { Pool } from "./src/pool.ts"
 
 // magpie's host only calls default.server; setup exists so check.mjs's
 // OpenCode 2.x shape check passes (default export of {id, setup}).
 async function setup(): Promise<void> {}
 
 async function server(input: PluginInput, options?: PluginOptions) {
-  return buildHooks(input, options)
+  const settings = contract.settingsOf(input ?? {}, options)
+  const pool = new Pool({
+    binary: cliPath(),
+    stateDir: contract.resolveStateDir(),
+    sandbox: settings.sandbox,
+    sessionMode: settings.bypass ? "bypass" : "accept-edits",
+    maxLive: 8,
+    idleMs: 600_000,
+  })
+  const fetchImpl = buildFetch({ pool, options: settings, readAuthStatus: () => readAuthStatus() })
+  return buildHooks(input, options, { fetchImpl })
 }
 
 export default { id: PROVIDER_ID, setup, server }

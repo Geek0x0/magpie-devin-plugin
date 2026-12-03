@@ -239,17 +239,21 @@ function settingsOf(input: PluginInput, options: PluginOptions | undefined): Set
   return out
 }
 
+/** Never the host's directory/worktree: magpie passes the user's project root there. */
+export function resolveStateDir(): string {
+  return (
+    process.env.DEVIN_ACP_STATE_DIR ??
+    join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "magpie", "devin-acp")
+  )
+}
+
 function notReadyFetch(_url: string, _init: RequestInit): Promise<Response> {
   return Promise.resolve(errorResponse(503, "api_error", "devin-acp is not wired yet"))
 }
 
 export async function buildHooks(input: PluginInput, options?: PluginOptions, deps: HooksDeps = {}) {
   const settings = settingsOf(input ?? {}, options)
-  // Never the host's directory/worktree: magpie passes the user's project root there.
-  const stateDir =
-    deps.stateDir ??
-    process.env.DEVIN_ACP_STATE_DIR ??
-    join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "magpie", "devin-acp")
+  const stateDir = deps.stateDir ?? resolveStateDir()
   const now = deps.now ?? Date.now
   const authStatus = deps.readAuthStatus ?? readAuthStatus
   const listJson = deps.listModelsJson ?? listModelsJson
@@ -338,4 +342,4 @@ export async function buildHooks(input: PluginInput, options?: PluginOptions, de
   }
 }
 
-export const _internal = { STATIC_MODELS, settingsOf, notReadyFetch, CACHE_TTL_MS, PROBE_TIMEOUT_MS }
+export const _internal = { STATIC_MODELS, settingsOf, resolveStateDir, notReadyFetch, CACHE_TTL_MS, PROBE_TIMEOUT_MS }
