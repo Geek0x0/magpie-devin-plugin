@@ -8,6 +8,7 @@ import { AcpRpcError } from "../src/acp/rpc.ts"
 import { CliMissingError, CliTimeoutError } from "../src/cli.ts"
 import { classify } from "../src/errors.ts"
 import { Pool } from "../src/pool.ts"
+import { buildUsage, forgetUsage } from "../src/usage.ts"
 import type { AcpStopReason } from "../src/types.ts"
 
 type Step = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "toolCall"; name: string; input: unknown }
@@ -20,6 +21,7 @@ type FetchOpts = {
   cancelHold?: number
   stopReason?: AcpStopReason
   cancelWaitMs?: number
+  promptUsage?: Record<string, number>
 }
 
 const BINARY = fileURLToPath(new URL("./fixtures/fake-devin", import.meta.url))
@@ -37,6 +39,7 @@ function fetchWith(o: FetchOpts = {}) {
     steps: o.steps ?? [{ type: "text", text: "ok" }],
     hold: o.hold,
     cancelHold: o.cancelHold,
+    promptUsage: o.promptUsage,
     stopReason: o.stopReason,
   })
   const pool = new Pool({
@@ -320,6 +323,15 @@ describe("fetch", () => {
     expect(text.match(/SYS-replay/g)).toHaveLength(1)
   })
 
+  it("does not record a 0 / 0 usage card when the context size is unknown", async () => {
+    forgetUsage("s1")
+    const f = fetchWith({ promptUsage: { inputTokens: 10, outputTokens: 2 } })
+    const r = await f(url(), req({ model: "adaptive", messages: [{ role: "user", content: "hi" }] }))
+    expect((await r.json()).usage).toMatchObject({ input_tokens: 10, output_tokens: 2 })
+    const u = await buildUsage({ readAuthStatus: async () => ({ signedIn: true }) as any })
+    expect(u.windows).toEqual([])
+  })
+
   it("serializes concurrent requests on one key", async () => {
     const f = fetchWith({ steps: [{ type: "text", text: "ok" }], hold: 300 })
     const u1 = { role: "user", content: "one" }
@@ -342,5 +354,12 @@ describe("classify", () => {
     expect(classify(new CliTimeoutError(["x"], 1)).status).toBe(503)
     expect(classify(new AcpRpcError("bad", -32602)).status).toBe(400)
     expect(classify(new Error("boom")).status).toBe(500)
+  })
+  it("maps sandbox failures to api_error 503 with an install hint", () => {
+    for (const err of [new Error("bwrap: setting up uid map: Permission denied"), new AcpRpcError("sandbox failed to start", -32603)]) {
+      const c = classify(err)
+      expect(c).toMatchObject({ status: 503, type: "api_error" })
+      expect(c.message).toMatch(/install bubblewrap or disable sandbox/)
+    }
   })
 })

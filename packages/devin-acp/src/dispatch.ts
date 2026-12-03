@@ -195,7 +195,7 @@ export function buildFetch(deps: {
         ...encoder.events,
         usage(u) {
           encoder.events.usage(u)
-          recordUsage(key, { used: u.used, size: u.size })
+          if (u.size > 0) recordUsage(key, { used: u.used, size: u.size })
           session.lastUsedAt = Date.now()
         },
         end(r) {
