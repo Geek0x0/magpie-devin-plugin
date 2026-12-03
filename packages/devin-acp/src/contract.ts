@@ -60,6 +60,8 @@ export type Model = {
   variants: Record<string, unknown>
   release_date: string | undefined
   status: "active"
+  /** Set only for models the catalog prices at zero; magpie shows a free badge. */
+  free?: true
 }
 
 type Settings = Required<PluginOptions>
@@ -80,7 +82,10 @@ function model(
   info: { name?: string; family?: string; limit?: Model["limit"]; cost?: { input: number; output: number; cache: { read: number } } },
   image: boolean,
 ): Model {
+  const c = info.cost
+  const free = c !== undefined && c.input === 0 && c.output === 0 && c.cache.read === 0
   return {
+    ...(free ? { free: true as const } : {}),
     id,
     name: info.name ?? id,
     family: info.family || id,
@@ -108,10 +113,10 @@ function model(
 // Design doc section 8.4: served when no probe has ever succeeded.
 const STATIC_MODELS: Record<string, Model> = Object.fromEntries(
   [
-    "adaptive",
     "swe-2-1-medium",
-    "fusion-claude-fable-5-2-medium-sidekick-swe-2-1-medium",
     "swe-2-1-high",
+    "adaptive",
+    "fusion-claude-fable-5-2-medium-sidekick-swe-2-1-medium",
   ].map((id) => [id, model(id, {}, true)]),
 )
 
@@ -121,10 +126,21 @@ function fallbackModels(): Record<string, Model> {
   return out
 }
 
-/** One OpenCode Model per id; an empty `ids` list falls back to the whole catalog. */
+/** `adaptive` and `fusion*` routers go last so a concrete model leads the picker. */
+function rank(id: string): number {
+  return id === "adaptive" || id.startsWith("fusion") ? 1 : 0
+}
+
+/**
+ * One OpenCode Model per id; an empty `ids` list falls back to the whole
+ * catalog. Order is kept except that `adaptive`/`fusion*` move to the end.
+ */
 export function toOpenCodeModels(catalog: Catalog, ids: string[], images: Set<string>): Record<string, Model> {
   const byId = new Map(catalog.models.map((m) => [m.modelID, m]))
-  const list = ids.length > 0 ? ids : catalog.models.map((m) => m.modelID)
+  const list = (ids.length > 0 ? ids : catalog.models.map((m) => m.modelID))
+    .map((id, i) => ({ id, i }))
+    .sort((a, b) => rank(a.id) - rank(b.id) || a.i - b.i)
+    .map((e) => e.id)
   const out: Record<string, Model> = {}
   for (const id of list) {
     const info = byId.get(id)
@@ -282,6 +298,15 @@ export async function buildHooks(input: PluginInput, options?: PluginOptions, de
     if (timer) clearTimeout(timer)
 
     const probed = settled !== "timeout" && settled[0].status === "fulfilled" ? settled[0].value : undefined
+    if (!probed || probed.ids.length === 0) {
+      const reason =
+        settled === "timeout"
+          ? `timed out after ${PROBE_TIMEOUT_MS}ms`
+          : settled[0].status === "rejected"
+            ? String((settled[0].reason as { message?: unknown } | null)?.message ?? settled[0].reason)
+            : "no models offered"
+      process.stderr.write(`[devin-acp] model probe failed: ${reason}; serving ${cached ? "cached" : "static"} fallback\n`)
+    }
     if (settled !== "timeout" && probed && probed.ids.length > 0) {
       const listed = settled[1].status === "fulfilled" ? parseCatalog(settled[1].value) : undefined
       const catalog = listed && listed.models.length > 0 ? listed : (cached?.catalog ?? { models: [], families: [] })

@@ -19,6 +19,7 @@ const contexts = new Map<string, { used: number; size: number }>()
 let lastKey: string | undefined
 
 export function recordUsage(key: string, u: { used: number; size: number }): void {
+  contexts.delete(key)
   contexts.set(key, u)
   lastKey = key
 }
@@ -26,14 +27,23 @@ export function recordUsage(key: string, u: { used: number; size: number }): voi
 export function forgetUsage(key: string): void {
   contexts.delete(key)
   if (lastKey === key) {
-    lastKey = undefined
+    // Fall back to the most recently recorded remaining session (Map keeps
+    // insertion order; recordUsage re-inserts on every update).
+    lastKey = [...contexts.keys()].at(-1)
   }
 }
 
 export async function buildUsage(deps: {
   readAuthStatus: () => Promise<AuthStatus>
 }): Promise<UsageResult> {
-  const st = await deps.readAuthStatus()
+  let st: AuthStatus
+  try {
+    st = await deps.readAuthStatus()
+  } catch {
+    // The usage card is best effort: an unreadable `devin auth status`
+    // must not fail the host's usage poll.
+    return { windows: [] }
+  }
   if (!st.signedIn) {
     return { signIn: "expired", windows: [] }
   }
@@ -50,6 +60,7 @@ export async function buildUsage(deps: {
   }
   const result: UsageResult = { windows }
   if (st.plan !== undefined) result.plan = st.plan
-  if (st.name !== undefined) result.user = st.name
+  const user = st.name !== undefined && st.email !== undefined ? `${st.name} <${st.email}>` : (st.name ?? st.email)
+  if (user !== undefined) result.user = user
   return result
 }

@@ -3,8 +3,8 @@ import { existsSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { expect, it } from "vitest"
-import { buildHooks, type HooksDeps } from "../src/contract.ts"
+import { expect, it, vi } from "vitest"
+import { buildHooks, toOpenCodeModels, type HooksDeps } from "../src/contract.ts"
 
 const fixture = (name: string): unknown =>
   JSON.parse(readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), "utf8"))
@@ -78,5 +78,31 @@ it("keeps plugin state out of the project directory", async () => {
   } finally {
     if (prev === undefined) delete process.env.DEVIN_ACP_STATE_DIR
     else process.env.DEVIN_ACP_STATE_DIR = prev
+  }
+})
+it("orders adaptive and fusion models last and marks zero-cost models free", () => {
+  const catalog = {
+    families: [],
+    models: [
+      { modelID: "paid", name: "Paid", family: "p", limit: { context: 1, output: 1 }, cost: { input: 1, output: 2, cache: { read: 0 } } },
+      { modelID: "swe-2-1-medium", name: "SWE", family: "swe", limit: { context: 1, output: 1 }, cost: { input: 0, output: 0, cache: { read: 0 } } },
+    ],
+  }
+  const m = toOpenCodeModels(catalog, ["adaptive", "fusion-x", "paid", "swe-2-1-medium"], new Set())
+  expect(Object.keys(m)).toEqual(["paid", "swe-2-1-medium", "adaptive", "fusion-x"])
+  expect(m["swe-2-1-medium"].free).toBe(true)
+  expect(m.paid.free).toBeUndefined()
+  // Unknown pricing (not in the catalog) is not claimed to be free.
+  expect(m.adaptive.free).toBeUndefined()
+})
+it("logs one stderr line when the model probe fails", async () => {
+  const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+  try {
+    const h: any = await buildHooks(input(), {}, deps({ probeSessionModels: async () => { throw new Error("boom") } }))
+    await h.provider.models({ models: {} }, { auth: { type: "api", key: "devin-cli" } })
+    const lines = write.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("[devin-acp]"))
+    expect(lines).toEqual(["[devin-acp] model probe failed: boom; serving static fallback\n"])
+  } finally {
+    write.mockRestore()
   }
 })

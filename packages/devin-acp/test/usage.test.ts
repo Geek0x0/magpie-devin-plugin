@@ -24,4 +24,24 @@ describe("usage", () => {
     const u = await buildUsage({ readAuthStatus: async () => ({ signedIn: false }) })
     expect(u.signIn).toBe("expired")
   })
+
+  it("degrades to an empty card when the auth reader rejects", async () => {
+    await expect(buildUsage({ readAuthStatus: async () => { throw new Error("devin missing") } })).resolves.toEqual({ windows: [] })
+  })
+
+  it("shows the email next to the name when known", async () => {
+    const u = await buildUsage({ readAuthStatus: async () => ({ signedIn: true, name: "Ada", email: "ada@example.com" }) })
+    expect(u.user).toBe("Ada <ada@example.com>")
+    const e = await buildUsage({ readAuthStatus: async () => ({ signedIn: true, email: "ada@example.com" }) })
+    expect(e.user).toBe("ada@example.com")
+  })
+
+  it("falls back to the latest remaining session after forgetting the last one", async () => {
+    recordUsage("older", { used: 1, size: 10 })
+    recordUsage("newer", { used: 2, size: 20 })
+    forgetUsage("newer")
+    const u = await buildUsage({ readAuthStatus: async () => ({ signedIn: true }) })
+    expect(u.windows[0]).toMatchObject({ amount: 1, limit: 10 })
+    forgetUsage("older")
+  })
 })
