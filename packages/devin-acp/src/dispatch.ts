@@ -272,7 +272,7 @@ export function buildFetch(deps: {
       s.bind(turn)
       markBusy(session, s.segment)
       watchAbort(turn, s.segment)
-      for (const r of results) turn.resolveToolResult(r.id, r.text, r.isError, s.ev)
+      turn.resolveToolResults(results, s.ev)
       return s.finishResponse()
     }
 

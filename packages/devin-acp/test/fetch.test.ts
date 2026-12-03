@@ -201,6 +201,44 @@ describe("fetch", () => {
     expect(JSON.stringify(t.prompts)).not.toContain("[tool_result]")
   })
 
+  it("resumes two visible tool results in one request while a late call is held", async () => {
+    const f = fetchWith({
+      steps: [
+        {
+          type: "parallelToolCalls",
+          calls: [
+            { name: "read_file", input: { p: "a" } },
+            { name: "read_file", input: { p: "b" } },
+            { name: "read_file", input: { p: "c" }, delayMs: 500 },
+          ],
+        } as any,
+        { type: "text", text: "after-all" },
+      ],
+    })
+    const tools = [{ name: "read_file", description: "", input_schema: { type: "object" } }]
+    const q = { role: "user", content: "hi" }
+    const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+    const ab = r1.content.filter((c: any) => c.type === "tool_use")
+    expect(ab).toHaveLength(2)
+    // c is held while parked: wait until it has arrived at the bridge.
+    await new Promise((r) => setTimeout(r, 700))
+    const m2 = [
+      q,
+      { role: "assistant", content: ab },
+      { role: "user", content: ab.map((u: any) => ({ type: "tool_result", tool_use_id: u.id, content: "R" })) },
+    ]
+    const r2 = await (await f(url(), req({ model: "adaptive", tools, messages: m2 }))).json()
+    const c = r2.content.filter((x: any) => x.type === "tool_use")
+    expect(c).toHaveLength(1)
+    expect(r2.stop_reason).toBe("tool_use")
+    expect(poolOf().parkedCount()).toBe(1)
+    const m3 = [...m2, { role: "assistant", content: c }, { role: "user", content: [{ type: "tool_result", tool_use_id: c[0].id, content: "C" }] }]
+    const r3 = await (await f(url(), req({ model: "adaptive", tools, messages: m3 }))).json()
+    expect(JSON.stringify(r3)).toContain("after-all")
+    expect(r3.stop_reason).toBe("end_turn")
+    expect(traceOf().prompts.length).toBe(1)
+  })
+
   it("cancels a parked turn on a new user message and keeps the process", async () => {
     const f = fetchWith({ steps: [{ type: "toolCall", name: "read_file", input: {} }] })
     const tools = [{ name: "read_file", description: "", input_schema: { type: "object" } }]

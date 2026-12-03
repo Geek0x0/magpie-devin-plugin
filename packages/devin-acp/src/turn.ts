@@ -31,6 +31,8 @@ export type Turn = {
   parked: boolean;
   pending: Map<string, BridgeCall>;
   resolveToolResult(id: string, text: string, isError: boolean, ev?: TurnEvents): boolean;
+  /** Resolve several results, then un-park/flush once. Returns how many ids were pending. */
+  resolveToolResults(results: Array<{ id: string; text: string; isError: boolean }>, ev?: TurnEvents): number;
   cancel(): void;
   done: Promise<void>;
   /** Resolves once the ACP `session/prompt` has actually returned (or failed). */
@@ -417,23 +419,32 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
     },
     pending,
     resolveToolResult(id: string, text: string, isError: boolean, nextEv?: TurnEvents): boolean {
-      if (!pending.has(id)) return false;
-      pending.delete(id);
-      batchIds.delete(id);
-      const timer = toolTimers.get(id);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        toolTimers.delete(id);
+      return turn.resolveToolResults([{ id, text, isError }], nextEv) > 0;
+    },
+    resolveToolResults(results, nextEv): number {
+      let matched = 0;
+      for (const { id, text, isError } of results) {
+        if (!pending.has(id)) continue;
+        matched++;
+        pending.delete(id);
+        batchIds.delete(id);
+        const timer = toolTimers.get(id);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          toolTimers.delete(id);
+        }
+        session.bridge.resolve(id, text, isError);
       }
-      const ok = session.bridge.resolve(id, text, isError);
-      if (parked) {
+      // One resume per request: un-parking per result would reopen a segment
+      // that a held-call flush had just closed again.
+      if (matched > 0 && parked) {
         if (nextEv) sink = nextEv;
         unpark({ resume: true });
         // Calls that arrived while parked are delivered on the resumed
         // segment, which parks again for their results.
         if (batch.length > 0) park();
       }
-      return ok;
+      return matched;
     },
     cancel,
     done,

@@ -237,6 +237,55 @@ describe("turn state machine", () => {
     expect(trace().cancels).toEqual([]);
   });
 
+  it("resolves a parked batch in one pass when a late call is held", async () => {
+    process.env.DEVIN_ACP_SCENARIO = JSON.stringify({
+      steps: [
+        {
+          type: "parallelToolCalls",
+          calls: [
+            { name: "a", input: {} },
+            { name: "b", input: {} },
+            { name: "c", input: {}, delayMs: 500 },
+          ],
+        },
+        { type: "text", text: "after-all" },
+      ],
+    });
+    ev = recorder();
+    const session = await acquireSession();
+    // Wide batch window so a and b always share it; c lands well after it.
+    const t = startTurn(session, [{ type: "text", text: "hi" }], ev, { batchMs: 150 });
+    await t.done;
+    expect(ev.toolUses.map((c) => c.name).sort()).toEqual(["a", "b"]);
+    await waitFor(() => t.pending.size === 3);
+    await sleep(200);
+    expect(ev.toolUses).toHaveLength(2);
+
+    const second = recorder();
+    const results = ev.toolUses.map((c) => ({ id: c.bridgeCallId, text: c.name, isError: false }));
+    expect(t.resolveToolResults(results, second)).toBe(2);
+    await sleep(100);
+    expect(second.toolUses.map((c) => c.name)).toEqual(["c"]);
+    expect(second.ends).toEqual(["end_turn"]);
+    expect(t.parked).toBe(true);
+    expect([...t.pending.values()].map((c) => c.name)).toEqual(["c"]);
+
+    // An unknown id must not change park state.
+    expect(t.resolveToolResults([{ id: "nope", text: "", isError: false }], recorder())).toBe(0);
+    expect(t.parked).toBe(true);
+
+    const third = recorder();
+    expect(t.resolveToolResult(second.toolUses[0].bridgeCallId, "C", false, third)).toBe(true);
+    await waitFor(() => third.ends.length === 1);
+    expect(third.texts).toContain("after-all");
+    expect(third.ends).toEqual(["end_turn"]);
+    expect(third.toolUses).toEqual([]);
+    expect(second.ends).toEqual(["end_turn"]);
+    expect(second.toolUses).toHaveLength(1);
+    expect(t.pending.size).toBe(0);
+    expect(trace().cancels).toEqual([]);
+  });
+
   it("does not time out a parked turn", async () => {
     const t = await startWithOneTool({ turnTimeoutMs: 50 });
     await t.done;
