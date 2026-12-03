@@ -1,5 +1,5 @@
 // test/contract.test.ts
-import { mkdtempSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -62,4 +62,21 @@ it("chat.headers injects the session id", async () => {
   const h: any = await buildHooks(input(), {}, deps()); const out = { headers: {} as Record<string,string> }
   await h["chat.headers"]({ sessionID: "ses-1" }, out)
   expect(out.headers["x-devin-acp-session"]).toBe("ses-1")
+})
+it("keeps plugin state out of the project directory", async () => {
+  const stateEnv = mkdtempSync(join(tmpdir(), "dac-state-"))
+  const project = mkdtempSync(join(tmpdir(), "dac-project-"))
+  const prev = process.env.DEVIN_ACP_STATE_DIR
+  process.env.DEVIN_ACP_STATE_DIR = stateEnv
+  try {
+    const { stateDir: _omit, ...d } = deps()
+    const h: any = await buildHooks(input({ directory: project, worktree: project }), {}, d)
+    await h.provider.models({ models: {} }, { auth: { type: "api", key: "devin-cli" } })
+    expect(existsSync(join(stateEnv, "models.json"))).toBe(true)
+    expect(existsSync(join(project, "models.json"))).toBe(false)
+    expect(existsSync(join(project, "ws"))).toBe(false)
+  } finally {
+    if (prev === undefined) delete process.env.DEVIN_ACP_STATE_DIR
+    else process.env.DEVIN_ACP_STATE_DIR = prev
+  }
 })

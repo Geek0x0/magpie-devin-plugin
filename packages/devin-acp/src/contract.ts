@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
 import { join } from "node:path"
 import { AcpClient } from "./acp/client.ts"
 import { AcpRpc } from "./acp/rpc.ts"
@@ -113,7 +114,7 @@ const STATIC_MODELS: Record<string, Model> = Object.fromEntries(
 )
 
 function fallbackModels(): Record<string, Model> {
-  const out: Record<string, Model> = { ...STATIC_MODELS }
+  const out: Record<string, Model> = structuredClone(STATIC_MODELS)
   Object.defineProperty(out, FELL_BACK, { value: true, enumerable: false })
   return out
 }
@@ -244,7 +245,11 @@ function notReadyFetch(_url: string, _init: RequestInit): Promise<Response> {
 
 export async function buildHooks(input: PluginInput, options?: PluginOptions, deps: HooksDeps = {}) {
   const settings = settingsOf(input ?? {}, options)
-  const stateDir = deps.stateDir ?? input?.directory ?? input?.worktree ?? process.cwd()
+  // Never the host's directory/worktree: magpie passes the user's project root there.
+  const stateDir =
+    deps.stateDir ??
+    process.env.DEVIN_ACP_STATE_DIR ??
+    join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "magpie", "devin-acp")
   const now = deps.now ?? Date.now
   const authStatus = deps.readAuthStatus ?? readAuthStatus
   const listJson = deps.listModelsJson ?? listModelsJson
