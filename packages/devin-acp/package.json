@@ -1,13 +1,26 @@
 {
   "name": "@magpie-community/opencode-devin-acp",
   "version": "0.1.0",
-  "description": "Devin as an ACP agent (devin acp) in OpenCode and magpie, via the Agent Client Protocol",
+  "description": "Devin CLI as a magpie/OpenCode provider through its ACP server (devin acp)",
   "type": "module",
-  "main": "./index.mjs",
-  "exports": "./index.mjs",
-  "files": ["index.mjs", "README.md"],
+  "main": "./index.ts",
+  "files": ["index.ts", "src", "mcp-stdio-proxy.cjs", "README.md", "README.en.md", "LICENSE", "NOTICE"],
   "keywords": ["opencode", "opencode-plugin", "magpie", "devin", "acp", "agent-client-protocol"],
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/magpie-community/plugins.git", "directory": "packages/devin-acp" },
-  "magpie": { "options": { "processModel": "daemon", "sessionMode": "bypass" } }
+  "scripts": {
+    "test": "vitest run",
+    "check": "bun scripts/check.mjs devin-acp"
+  },
+  "devDependencies": {
+    "vitest": "^3",
+    "typescript": "^5",
+    "@types/node": "^22"
+  },
+  "magpie": {
+    "name": "Devin (ACP)",
+    "icon": "devin",
+    "summary": { "en": "Devin CLI through its ACP server.", "zh": "通过 ACP 接入本机 Devin CLI。" },
+    "maxConcurrency": 2
+  }
 }

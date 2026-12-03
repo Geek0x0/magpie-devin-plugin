@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "plugins": [
+    { "package": "@magpie-community/opencode-devin-acp", "name": "Devin (ACP)", "providers": ["devin-acp"], "community": true,
+      "summary": { "en": "Devin CLI through its ACP server.", "zh": "通过 ACP 接入本机 Devin CLI。" } }
+  ]
+}
