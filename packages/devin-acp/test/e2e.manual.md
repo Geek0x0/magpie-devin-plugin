@@ -3,10 +3,25 @@
 - Date: 2026-12-02/03 (machine clock 2026-12-03 UTC)
 - devin: devin 3000.16.11 (75828d707425)
 - magpie: 0.1.5445
-- Code: 7e87f0c (eviction hardening on top of 5f07b5c)
+- Code: 000656e (final: batch resume fix on top of the whole-branch fix wave 9424af9..d08f6a2)
 - Model: `swe-2-1-medium` (first non-adaptive/fusion id of 121 from `hooks.provider.models`)
 - Script: `test/e2e.manual.mjs` (`bun test/e2e.manual.mjs`; `ONLY="a,b"` selects checks). Fresh temp state dir under /tmp/opencode per run.
-- Final run: /tmp/opencode/e2e-run6.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL. A second run of only the parallel check (same code) was also NOT EXERCISED.
+- Final run (post-fix): /tmp/opencode/e2e-postfix.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL.
+- Prior run (before the whole-branch fix wave): /tmp/opencode/e2e-run6.log, exit 0: 7 PASS, 1 NOT EXERCISED, 0 FAIL.
+
+## Checks (run7, final code 000656e)
+| Check | Result | Assertions and evidence |
+|---|---|---|
+| streaming | PASS | status 200; first text_delta 18045ms, message_stop 47444ms, gap 29399ms (>=300ms); 103 text_delta events (>=3 required); 111 SSE events. |
+| bridge tool | PASS | stop1=tool_use; id `69d733db-6c89-4b5a-81ed-ad22ef739661` is in the active turn's pending set; parkedCount=1; tool_result then end_turn "done"; same sessionId (`petal-musician`) and pid 809793. |
+| identical-args parallel tools | **NOT EXERCISED** | 3 attempts; batch counts [0,0,0] (the model issued no bridged tool_use in the turn). Collision handling is covered by unit test test/bridge.test.ts "routes identical-argument parallel calls". |
+| parked continuation survives 90s | PASS | stop1=tool_use; parkedCount=1 right after park and still 1 after 90s; pid 814312 unchanged, sessionId `abyssinian-mangosteen` unchanged, aliveAfter90s=true; then end_turn "done" (resumed, not rebuilt). |
+| abort | PASS | aborted at 2001ms, stream ended 2002ms (1ms after abort), no hang; follow-up took the new_turn path on the same session: sessionId `accurate-catamaran` and pid 817208 unchanged; end_turn "OK". |
+| 401 | PASS | status 401, X-Magpie-Sign-In: expired. |
+| restart recovery | PASS | kill -9 pid 817543; first request after the kill: 200, end_turn, "PINEAPPLE", new pid 817894. |
+| no orphans | PASS | forced single evict: pid 818135 gone, its cwd removed; then pool.shutdown(): all 10 tracked pids dead, no session cwd left. |
+
+## Checks (run6, code 7e87f0c)
 
 ## Install into magpie
 - `magpie plugin add ./packages/devin-acp`: id `devin-acp`, 121 models, "not signed in".
@@ -25,6 +40,7 @@
 | no orphans | PASS | forced single evict: pid 677190 gone, its cwd removed, session removed; then pool.shutdown(): all 10 tracked pids dead, no session cwd left. (No cmdline/pgrep filter: devin's argv does not contain the state dir.) |
 
 ## Notes
+- run7 re-ran the same 8 checks after the whole-branch fix wave (C1 cancelled-body recovery, system prompt, raw per-call usage, post-park tool delivery, cancel-before-next, sync group kill + ws sweep, env-token bridge, sandbox api_error, busy-session eviction, cancelled-first-turn history, shared pool) and the batch-resume fix (000656e). No regression; restart recovery still passes on the first request after the kill.
 - Before the eviction fix (run3), restart recovery failed on the first request after the kill; fixed by 5f07b5c, passing since run4.
 - run4 streaming gap was 278ms on a 100-number prompt (model speed); prompt lengthened to 300 numbers, 300ms threshold unchanged.
 - abort partialChars is 0 here: the model emits no text within 2s. The follow-up therefore uses the history with an empty assistant text, which still matches the session's recorded hash; that path (new_turn, same pid and session) is what was asserted.
