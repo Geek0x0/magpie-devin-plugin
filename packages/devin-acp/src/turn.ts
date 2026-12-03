@@ -8,6 +8,11 @@ export const TURN_TIMEOUT = 300_000;
 export const TOOL_TIMEOUT = 1_800_000;
 export const TOOL_BATCH_MS = 60;
 
+/** Bridge reply for any tool call that can no longer reach a client. */
+export const TURN_ENDED = "turn ended";
+/** Text of the response to a partial tool-result request while the turn stays parked. */
+export const AWAITING_RESULTS = "(waiting for the remaining tool results)";
+
 export type TurnUsage = {
   inputTokens: number;
   outputTokens: number;
@@ -28,10 +33,14 @@ export type TurnEvents = {
 };
 
 export type Turn = {
-  parked: boolean;
+  readonly parked: boolean;
   pending: Map<string, BridgeCall>;
   resolveToolResult(id: string, text: string, isError: boolean, ev?: TurnEvents): boolean;
-  /** Resolve several results, then un-park/flush once. Returns how many ids were pending. */
+  /**
+   * Resolve several results, then un-park/flush once. Returns how many ids
+   * were pending. When delivered calls are still unanswered afterwards the
+   * turn stays parked and `ev` receives a complete, immediate response.
+   */
   resolveToolResults(results: Array<{ id: string; text: string; isError: boolean }>, ev?: TurnEvents): number;
   cancel(): void;
   done: Promise<void>;
@@ -225,16 +234,58 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
       batchTimer = null;
     }
     if (batch.length === 0) return;
-    // Parked with the segment already delivered: there is no consumer for
-    // these calls until the resume installs the next sink, which flushes them.
-    if (parked && segmentEnded && !settled) return;
-    if (settled) {
-      // The prompt already ended: emit the batched tool uses but never park —
-      // a parked session would pin the process against idle eviction forever.
-      emitToolUses(batch.splice(0));
+    if (settled || cancelled) {
+      // The prompt already ended (or is being cancelled): no client can
+      // answer these calls any more, so fail them back to Devin and emit
+      // nothing — a tool_use here would make the client run a tool whose
+      // result has nowhere to go.
+      for (const c of batch.splice(0)) {
+        pending.delete(c.bridgeCallId);
+        batchIds.delete(c.bridgeCallId);
+        clearToolTimer(c.bridgeCallId);
+        session.bridge.resolve(c.bridgeCallId, TURN_ENDED, true);
+      }
       return;
     }
+    // Parked with the segment already delivered: there is no consumer for
+    // these calls until the resume installs the next sink, which flushes them.
+    if (parked && segmentEnded) return;
     park();
+  }
+
+  function clearToolTimer(id: string): void {
+    const timer = toolTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toolTimers.delete(id);
+    }
+  }
+
+  /**
+   * Leave nothing behind once the turn can no longer deliver tool calls:
+   * no tool timers, no unanswered bridge calls, no parked marker on the
+   * session, and a bridge handler that fails every later call at once
+   * instead of re-parking a dead turn.
+   */
+  function teardown(): void {
+    for (const timer of toolTimers.values()) clearTimeout(timer);
+    toolTimers.clear();
+    if (batchTimer !== null) {
+      clearTimeout(batchTimer);
+      batchTimer = null;
+    }
+    for (const id of [...pending.keys()]) session.bridge.resolve(id, TURN_ENDED, true);
+    pending.clear();
+    batchIds.clear();
+    batch.length = 0;
+    parked = false;
+    const owner = activeTurns.get(session);
+    if (owner === undefined || owner === turn) {
+      session.parkedAt = null;
+      session.bridge.setOnCall((call) => {
+        session.bridge.resolve(call.bridgeCallId, TURN_ENDED, true);
+      });
+    }
   }
 
   function onToolTimeout(id: string): void {
@@ -260,21 +311,8 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   function cancel(): void {
     if (cancelled || settled) return;
     cancelled = true;
-    for (const [id, timer] of toolTimers) clearTimeout(timer);
-    toolTimers.clear();
-    for (const id of [...pending.keys()]) {
-      session.bridge.resolve(id, "cancelled", true);
-    }
-    pending.clear();
-    batchIds.clear();
-    batch.length = 0;
-    if (batchTimer !== null) {
-      clearTimeout(batchTimer);
-      batchTimer = null;
-    }
+    teardown();
     void session.client.cancel(session.sessionId).catch(() => {});
-    parked = false;
-    session.parkedAt = null;
     clearTurnTimer();
     if (!segmentEnded) endSegment("cancelled");
   }
@@ -322,28 +360,23 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   function finalize(stopReason: AcpStopReason): void {
     settled = true;
     clearTurnTimer();
-    if (batchTimer !== null) {
-      // A non-empty batch at prompt end is a test-harness artifact: the fake
-      // resolves tool calls instantly, so the prompt can outrun the batch
-      // window. Flush synchronously so the ordering toolUse→end is stable.
-      flushBatch();
-    }
+    // Calls still held in the batch can never be answered now: flushBatch
+    // fails them back to Devin and emits no tool_use.
+    flushBatch();
     endSegment(stopReason);
+    teardown();
     if (activeTurns.get(session) === turn) activeTurns.delete(session);
   }
 
   function fail(err: unknown): void {
     settled = true;
     clearTurnTimer();
-    if (batchTimer !== null) {
-      clearTimeout(batchTimer);
-      batchTimer = null;
-    }
     try {
       sink.error(err);
     } catch {}
     segmentEnded = true;
     resolveDone();
+    teardown();
     if (activeTurns.get(session) === turn) activeTurns.delete(session);
   }
 
@@ -399,7 +432,10 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   // Bridged tool calls arriving from the MCP bridge. This replaces whatever
   // handler the pool installed at acquire time for the duration of the turn.
   session.bridge.setOnCall((call: BridgeCall) => {
-    if (settled) return;
+    if (settled || cancelled) {
+      session.bridge.resolve(call.bridgeCallId, TURN_ENDED, true);
+      return;
+    }
     // Every call arriving while parked is held in the batch until resume.
     pending.set(call.bridgeCallId, call);
     batchIds.add(call.bridgeCallId);
@@ -428,16 +464,33 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
         matched++;
         pending.delete(id);
         batchIds.delete(id);
-        const timer = toolTimers.get(id);
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          toolTimers.delete(id);
-        }
+        clearToolTimer(id);
         session.bridge.resolve(id, text, isError);
       }
-      // One resume per request: un-parking per result would reopen a segment
-      // that a held-call flush had just closed again.
       if (matched > 0 && parked) {
+        const held = new Set(batch.map((c) => c.bridgeCallId));
+        if ([...pending.keys()].some((id) => !held.has(id))) {
+          // Results for calls the client already saw are still missing (e.g.
+          // the client posts them one request at a time): Devin is still
+          // waiting, so stay parked and answer this request right away —
+          // with any held calls as tool_use, else a short text — instead of
+          // giving it a segment that only the last result could end.
+          if (nextEv) {
+            const calls = batch.splice(0);
+            for (const c of calls) {
+              try {
+                nextEv.toolUse(c);
+              } catch {}
+            }
+            try {
+              if (calls.length === 0) nextEv.text(AWAITING_RESULTS);
+              nextEv.end("end_turn");
+            } catch {}
+          }
+          return matched;
+        }
+        // One resume per request: un-parking per result would reopen a segment
+        // that a held-call flush had just closed again.
         if (nextEv) sink = nextEv;
         unpark({ resume: true });
         // Calls that arrived while parked are delivered on the resumed

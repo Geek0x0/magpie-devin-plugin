@@ -11,6 +11,11 @@
  *
  * Not a module used in-process: tests spawn the `test/fixtures/fake-devin`
  * shell wrapper, which execs this file with `bun`.
+ *
+ * Scenario `crashOnInit: true`: on `initialize`, spawn a long-lived
+ * grandchild in this process group (its pid is written to the trace as
+ * `grandchildPid`, like a team-MCP child), then exit with code 1 without
+ * replying — a devin that dies during startup and leaves children behind.
  */
 import { appendFileSync, closeSync, openSync, writeSync } from "node:fs";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -43,6 +48,8 @@ type Scenario = {
   promptUsage?: Record<string, number>;
   /** Extra delay (ms) before replying to a prompt that was cancelled. */
   cancelHold?: number;
+  /** Spawn a grandchild, record its pid, and exit(1) on `initialize`. */
+  crashOnInit?: boolean;
 };
 
 type McpServerSpec = { name: string; command: string; args: string[] } & Record<string, unknown>;
@@ -421,6 +428,13 @@ async function handleLine(line: string): Promise<void> {
   }
 
   if (method === "initialize") {
+    if (scenario.crashOnInit) {
+      const grandchild = spawn("sleep", ["60"], { stdio: "ignore" });
+      writeTraceEvent((t) => {
+        (t as Trace & { grandchildPid?: number }).grandchildPid = grandchild.pid;
+      });
+      process.exit(1);
+    }
     reply(message.id, {
       protocolVersion: message.params?.protocolVersion ?? 1,
       agentCapabilities: { loadSession: true },

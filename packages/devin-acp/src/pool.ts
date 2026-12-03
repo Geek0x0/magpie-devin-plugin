@@ -6,6 +6,7 @@ import { AcpClient } from "./acp/client.ts";
 import { AcpRpc } from "./acp/rpc.ts";
 import { McpBridge, toolHashOf, type BridgeCall, type BridgeTool } from "./bridge.ts";
 import type { PermissionOutcome, SessionMode } from "./types.ts";
+import { activeTurn } from "./turn.ts";
 import { forgetUsage } from "./usage.ts";
 
 /** Locked constants: pool sizing, idle TTL, and the sweep cadence. */
@@ -113,6 +114,31 @@ function ensureModuleCleanup(): void {
 }
 
 /**
+ * SIGKILL a detached devin child's whole process group, then the child
+ * itself if it is somehow still alive. Never throws.
+ */
+function killGroup(child: ChildProcess | null | undefined): void {
+  const pid = child?.pid;
+  if (typeof pid === "number") {
+    try {
+      // Negative pid: the devin child was spawned detached, so it is its
+      // own process-group leader and the kill reaches any children it
+      // spawned (e.g. mcp proxies re-parented inside the group).
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // already gone — or the group is; either way the goal is met
+    }
+  }
+  if (child && child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/**
  * Remove `ws/` entries older than `maxAgeMs` (by mtime), skipping `keep`.
  * Best effort: never throws.
  */
@@ -213,14 +239,20 @@ export class Pool {
         return existing;
       }
       await this.evict(key, existing);
-      forgetUsage(key);
     }
 
     const wsDir = join(this.cfg.stateDir, "ws");
     await mkdir(wsDir, { recursive: true });
-    this.staleSweep ??= sweepStaleWorkspaces(wsDir, {
-      keep: new Set([...this.sessions.values()].map((s) => s.cwd)),
-    });
+    if (!this.staleSweep) {
+      // One sweep at a time; the field is cleared when it finishes so a
+      // long-lived pool sweeps again on a later acquire.
+      const sweep: Promise<unknown> = sweepStaleWorkspaces(wsDir, {
+        keep: new Set([...this.sessions.values()].map((s) => s.cwd)),
+      }).finally(() => {
+        if (this.staleSweep === sweep) this.staleSweep = null;
+      });
+      this.staleSweep = sweep;
+    }
     await this.staleSweep;
     const cwd = await mkdtemp(join(wsDir, "s-"));
 
@@ -270,6 +302,9 @@ export class Pool {
       this.enforceMaxLive(session);
       return session;
     } catch (err) {
+      // Group-kill first: close() alone only SIGTERMs the direct child and
+      // would leave its team-MCP grandchildren running.
+      killGroup((rpc as unknown as { child: ChildProcess | null }).child);
       await bridge.stop().catch(() => {});
       await client.close().catch(() => {});
       await rm(cwd, { recursive: true, force: true }).catch(() => {});
@@ -288,6 +323,10 @@ export class Pool {
     if (!session) return;
     if (expected && session !== expected) return;
     this.sessions.delete(key);
+    forgetUsage(key);
+    // Settle the turn first so its timers, pending bridge calls and parked
+    // marker go away before the process does.
+    activeTurn(session)?.cancel();
 
     // Kill first and synchronously: a caller that never awaits (exit path,
     // fire-and-forget eviction) must still not leak the process group.
@@ -332,25 +371,7 @@ export class Pool {
   }
 
   private killProcessGroup(session: Session): void {
-    const child = (session.client as unknown as { rpc: { child: ChildProcess | null } }).rpc.child;
-    const pid = child?.pid;
-    if (typeof pid === "number") {
-      try {
-        // Negative pid: the devin child was spawned detached, so it is its
-        // own process-group leader and the kill reaches any children it
-        // spawned (e.g. mcp proxies re-parented inside the group).
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        // already gone — or the group is; either way the goal is met
-      }
-    }
-    if (child && child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // already gone
-      }
-    }
+    killGroup((session.client as unknown as { rpc: { child: ChildProcess | null } }).rpc.child);
   }
 
   /**
@@ -371,8 +392,11 @@ export class Pool {
       } else {
         victim = candidates.reduce((a, b) => ((a.parkedAt ?? Infinity) <= (b.parkedAt ?? Infinity) ? a : b));
       }
-      // Fire-and-forget inside the size loop: the key leaves the map
-      // synchronously in evict() before its first await.
+      // Fire-and-forget inside the size loop is safe only because evict()
+      // deletes the key from the map synchronously, before its first await:
+      // the next iteration (and any concurrent acquire's enforceMaxLive)
+      // already sees the smaller map, so no victim is picked twice. Keep
+      // that delete synchronous if evict() ever changes.
       void this.evict(victim.key);
     }
   }

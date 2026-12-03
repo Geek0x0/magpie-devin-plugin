@@ -2,10 +2,11 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import net from "node:net";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BridgeCall, BridgeTool } from "../src/bridge.ts";
 import { Pool, type Session } from "../src/pool.ts";
-import { queueFor, startTurn, type TurnOpts, type TurnUsage } from "../src/turn.ts";
+import { activeTurn, queueFor, startTurn, TURN_ENDED, type TurnOpts, type TurnUsage } from "../src/turn.ts";
 
 // ---- helpers ----
 
@@ -170,6 +171,9 @@ describe("turn state machine", () => {
       ],
       events,
       { batchMs: 20 },
+      // Review fix F4: a batch still held when the prompt settles is failed
+      // back and never emitted, so the prompt must outlive the batch window.
+      { hold: 200 },
     );
     await t.done;
     expect(events.toolUses.map((x) => x.name)).toEqual(["a", "b"]);
@@ -398,5 +402,105 @@ describe("turn state machine", () => {
     const t = await startWithOneTool();
     await t.done;
     expect(t.resolveToolResult("unknown", "", false)).toBe(false);
+  });
+
+  it("cancel with a held batch call clears every timer, fails the call and unparks", async () => {
+    process.env.DEVIN_ACP_SCENARIO = JSON.stringify({
+      steps: [
+        {
+          type: "parallelToolCalls",
+          calls: [
+            { name: "a", input: {} },
+            { name: "b", input: {}, delayMs: 150 },
+          ],
+        },
+      ],
+    });
+    ev = recorder();
+    const session = await acquireSession();
+    // A distinctive tool timeout identifies the turn's per-call timers.
+    const TOOL_MS = 987_654;
+    const armed = new Set<unknown>();
+    const cleared = new Set<unknown>();
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    const setSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      const h = realSet(fn, ms);
+      if (ms === TOOL_MS) armed.add(h);
+      return h;
+    }) as never);
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((h: unknown) => {
+      cleared.add(h);
+      return realClear(h as never);
+    }) as never);
+    const resolved: Array<[string, string, boolean]> = [];
+    const realResolve = session.bridge.resolve.bind(session.bridge);
+    session.bridge.resolve = (id, text, isError) => {
+      resolved.push([id, text, isError]);
+      return realResolve(id, text, isError);
+    };
+    try {
+      const t = startTurn(session, [{ type: "text", text: "hi" }], ev, { batchMs: 10, toolTimeoutMs: TOOL_MS });
+      await t.done;
+      await waitFor(() => t.pending.size === 2);
+      expect(armed.size).toBe(2);
+      expect(t.parked).toBe(true);
+
+      t.cancel();
+      expect([...armed].every((h) => cleared.has(h))).toBe(true);
+      expect(t.pending.size).toBe(0);
+      expect(t.parked).toBe(false);
+      expect(session.parkedAt).toBeNull();
+      expect(resolved.map(([, text, isError]) => [text, isError])).toEqual([
+        [TURN_ENDED, true],
+        [TURN_ENDED, true],
+      ]);
+      expect(ev.toolUses.map((c) => c.name)).toEqual(["a"]);
+    } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
+  });
+
+  it("answers a tools/call arriving after cancel with an error and never re-parks", async () => {
+    const t = await startWithOneTool();
+    await t.done;
+    t.cancel();
+    await t.finished;
+    expect(activeTurn(s)).toBeUndefined();
+
+    const sock = net.connect(s.bridge.port, "127.0.0.1");
+    sock.setEncoding("utf8");
+    let buf = "";
+    sock.on("data", (d: string) => (buf += d));
+    sock.on("error", () => {});
+    await new Promise<void>((resolve) => sock.on("connect", () => resolve()));
+    sock.write(JSON.stringify({ magpie_bridge_token: s.bridge.token }) + "\n");
+    sock.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+    sock.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo", arguments: {} } }) + "\n");
+    await waitFor(() => buf.split("\n").some((l) => l.includes('"id":2')));
+    const reply = JSON.parse(buf.split("\n").find((l) => l.includes('"id":2'))!);
+    sock.destroy();
+    expect(reply.result).toMatchObject({ isError: true, content: [{ type: "text", text: TURN_ENDED }] });
+    expect(t.parked).toBe(false);
+    expect(s.parkedAt).toBeNull();
+    expect(t.pending.size).toBe(0);
+  });
+
+  it("emits no tool_use for a batch still held when the prompt settles", async () => {
+    const events = recorder();
+    // The auto-resolver answers the call at the bridge at once, so the prompt
+    // returns well inside the 500ms batch window.
+    const t = await startWith([{ type: "toolCall", name: "a", input: {} }, { type: "text", text: "fin" }], events, {
+      batchMs: 500,
+    });
+    await t.done;
+    await t.finished;
+    await sleep(550);
+    expect(events.toolUses).toEqual([]);
+    expect(events.ends).toEqual(["end_turn"]);
+    expect(t.parked).toBe(false);
+    expect(s.parkedAt).toBeNull();
+    expect(t.pending.size).toBe(0);
   });
 });

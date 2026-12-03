@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BridgeCall } from "../src/bridge.ts";
 import { Pool, type PoolConfig, signalHandler, spawnDevin, sweepStaleWorkspaces } from "../src/pool.ts";
+import { activeTurn, startTurn } from "../src/turn.ts";
 import type { SessionMode } from "../src/types.ts";
 import { buildUsage, recordUsage } from "../src/usage.ts";
 
@@ -70,6 +71,16 @@ afterEach(async () => {
 function isRunning(s: { client: unknown }): boolean {
   const child = (s.client as any).rpc.child;
   return child.exitCode === null && child.signalCode === null;
+}
+
+/** True while `pid` exists (signal 0 probes without delivering anything). */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
@@ -328,5 +339,82 @@ describe("Pool", () => {
     });
     // Flat PermissionOutcome — the AcpClient adds the wire envelope itself.
     expect(out).toEqual({ outcome: "selected", optionId: "yes" });
+  });
+
+  it("kills the whole process group when the child dies during init", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "devin-acp-crash-"));
+    const trace = join(dir, "trace.json");
+    const prevScenario = process.env.DEVIN_ACP_SCENARIO;
+    const prevTrace = process.env.DEVIN_ACP_TRACE;
+    process.env.DEVIN_ACP_SCENARIO = JSON.stringify({ steps: [], crashOnInit: true });
+    process.env.DEVIN_ACP_TRACE = trace;
+    try {
+      await expect(pool.acquire("crash", opts())).rejects.toThrow();
+    } finally {
+      process.env.DEVIN_ACP_SCENARIO = prevScenario;
+      process.env.DEVIN_ACP_TRACE = prevTrace;
+    }
+    const grandchild = JSON.parse(readFileSync(trace, "utf8")).grandchildPid as number;
+    expect(typeof grandchild).toBe("number");
+    await waitFor(() => !pidAlive(grandchild));
+    expect(pool.live).toBe(0);
+  });
+
+  it("settles a parked turn before tearing the session down on evict", async () => {
+    const prev = process.env.DEVIN_ACP_SCENARIO;
+    process.env.DEVIN_ACP_SCENARIO = JSON.stringify({ steps: [{ type: "toolCall", name: "echo", input: {} }] });
+    let s;
+    try {
+      s = await pool.acquire("evict-parked", opts());
+    } finally {
+      process.env.DEVIN_ACP_SCENARIO = prev;
+    }
+    const noop = () => {};
+    const t = startTurn(s, [{ type: "text", text: "hi" }], {
+      text: noop,
+      thought: noop,
+      internalTool: noop,
+      usage: noop,
+      toolUse: noop,
+      end: noop,
+      error: noop,
+    }, { batchMs: 10 });
+    await t.done;
+    expect(t.parked).toBe(true);
+    expect(s.parkedAt).not.toBeNull();
+    await pool.evict("evict-parked");
+    expect(t.parked).toBe(false);
+    expect(s.parkedAt).toBeNull();
+    expect(t.pending.size).toBe(0);
+    // The killed child rejects the prompt, which releases the session.
+    await t.finished;
+    expect(activeTurn(s)).toBeUndefined();
+  });
+
+  it("forgets the usage entry on evict and on shutdown", async () => {
+    await pool.acquire("usage-evict", opts());
+    recordUsage("usage-evict", { used: 7, size: 70 });
+    await pool.evict("usage-evict");
+    const signedIn = { readAuthStatus: async () => ({ signedIn: true }) as any };
+    expect((await buildUsage(signedIn)).windows).toEqual([]);
+
+    const p = poolWith({});
+    await p.acquire("usage-shutdown", opts());
+    recordUsage("usage-shutdown", { used: 8, size: 80 });
+    await p.shutdown();
+    expect((await buildUsage(signedIn)).windows).toEqual([]);
+  });
+
+  it("sweeps stale workspaces again on a later acquire", async () => {
+    const c = cfg();
+    const ws = join(c.stateDir, "ws");
+    const p = poolWith(c);
+    await p.acquire("first", opts());
+    const later = join(ws, "s-later");
+    mkdirSync(later);
+    const past = (Date.now() - 25 * 60 * 60 * 1000) / 1000;
+    utimesSync(later, past, past);
+    await p.acquire("second", opts());
+    expect(existsSync(later)).toBe(false);
   });
 });
