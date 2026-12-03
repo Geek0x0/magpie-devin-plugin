@@ -1,0 +1,88 @@
+import { describe, expect, it } from "vitest";
+import { createStreamEncoder, errorResponse, parseRequest, toAcpBlocks, toolResultsOf } from "../src/anthropic.ts";
+
+function rawEvents(raw: string): any[] {
+  return raw
+    .split("\n\n")
+    .map((f) => f.split("\n").find((l) => l.startsWith("data: ")))
+    .filter((l): l is string => !!l)
+    .map((l) => JSON.parse(l.slice(6)));
+}
+
+describe("anthropic encoder", () => {
+  it("never emits tool_result in the assistant message", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: true, internalTools: true, stream: true });
+    events.internalTool("▸ exec ls");
+    events.text("done");
+    events.end("end_turn");
+    const raw = await response().text();
+    expect(raw).not.toContain("tool_result");
+    expect(raw).toContain('"text_delta"');
+  });
+  it("opens and closes thinking blocks without overlap", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: true, internalTools: true, stream: true });
+    events.thought("a");
+    events.text("b");
+    events.thought("c");
+    events.internalTool("▸ t");
+    events.end("end_turn");
+    const idx = rawEvents(await response().text())
+      .filter((e) => e.type === "content_block_start")
+      .map((e) => e.index);
+    expect(idx).toEqual([...idx].sort((x, y) => x - y));
+    expect(new Set(idx).size).toBe(idx.length);
+  });
+  it("emits tool_use with the bridge id and input json delta", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: false, internalTools: true, stream: true });
+    events.toolUse({ bridgeCallId: "u1", name: "read_file", input: { path: "a" } });
+    events.end("end_turn");
+    const evs = rawEvents(await response().text());
+    expect(evs.find((e) => e.content_block?.type === "tool_use").content_block).toMatchObject({ id: "u1", name: "read_file" });
+    expect(evs.find((e) => e.delta?.type === "input_json_delta").delta.partial_json).toBe('{"path":"a"}');
+  });
+  it("forces stop_reason tool_use when a tool_use was emitted", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: false, internalTools: true, stream: true });
+    events.toolUse({ bridgeCallId: "u1", name: "read_file", input: {} });
+    events.end("end_turn");
+    const evs = rawEvents(await response().text());
+    expect(evs.at(-2).delta).toMatchObject({ stop_reason: "tool_use" });
+    expect(evs.at(-1).type).toBe("message_stop");
+  });
+  it("reports per-turn usage, not the session total", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: false, internalTools: true, stream: true });
+    events.usage({ inputTokens: 100, outputTokens: 20, cachedReadTokens: 30, cachedWriteTokens: 0, used: 1000, size: 262144 });
+    events.end("end_turn");
+    const delta = rawEvents(await response().text()).find((e) => e.type === "message_delta");
+    expect(delta.usage).toEqual({ input_tokens: 70, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 0 });
+  });
+  it("parses tool_result blocks", () => {
+    expect(toolResultsOf([{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "x", is_error: true }] }])).toEqual([
+      { id: "t1", text: "x", isError: true },
+    ]);
+  });
+  it("returns a non-stream body with the same blocks", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: false, internalTools: true, stream: false });
+    events.text("hi");
+    events.toolUse({ bridgeCallId: "u1", name: "n", input: { a: 1 } });
+    events.end("end_turn");
+    const res = response();
+    expect(res.headers.get("content-type")).toContain("application/json");
+    const body: any = await res.json();
+    expect(body).toMatchObject({ type: "message", role: "assistant", model: "m", stop_reason: "tool_use" });
+    expect(body.content).toEqual([
+      { type: "text", text: "hi" },
+      { type: "tool_use", id: "u1", name: "n", input: { a: 1 } },
+    ]);
+  });
+  it("builds anthropic error bodies", async () => {
+    expect(await errorResponse(401, "authentication_error", "x").json()).toMatchObject({ type: "error", error: { type: "authentication_error" } });
+  });
+  it("parses requests and prompt blocks defensively", () => {
+    const r = parseRequest({ model: "m", system: [{ type: "text", text: "a" }, { type: "text", text: "b" }], max_completion_tokens: 5, stream: true });
+    expect(r).toMatchObject({ model: "m", messages: [], tools: [], stream: true, maxTokens: 5 });
+    expect(
+      toAcpBlocks({ role: "user", content: [{ type: "text", text: "t" }, { type: "tool_result", tool_use_id: "x", content: "y" }] }),
+    ).toEqual([{ type: "text", text: "t" }]);
+    expect(toAcpBlocks({ role: "user", content: [] })).toEqual([{ type: "text", text: "" }]);
+  });
+});
