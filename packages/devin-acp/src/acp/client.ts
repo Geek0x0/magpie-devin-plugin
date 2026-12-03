@@ -170,8 +170,8 @@ export class AcpClient {
         // session-management calls only.
         { signal: opts.signal, timeoutMs: 0 },
       );
-      // Stage 0: `usage` is optional. `usage_update` notifications are
-      // cumulative, so only the prompt result may feed per-turn usage.
+      // `usage` is optional; when present it is the authoritative usage of
+      // this prompt and is reported after every `usage_update`.
       const usage = asRecord(result?.usage);
       if (usage && opts.onUsage) {
         try {

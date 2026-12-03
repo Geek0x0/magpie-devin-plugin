@@ -42,14 +42,14 @@ export type TurnOpts = {
   signal?: AbortSignal;
 };
 
-type SessionUsageBaseline = {
+type UsageCounters = {
   inputTokens: number;
   outputTokens: number;
   cachedReadTokens: number;
   cachedWriteTokens: number;
 };
 
-type UsageUpdateMeta = SessionUsageBaseline & { used: number; size: number };
+type UsageUpdateMeta = UsageCounters & { used: number; size: number };
 
 function metaOf(update: Record<string, unknown>): Record<string, unknown> {
   const meta = update._meta;
@@ -61,7 +61,12 @@ function numberAt(source: Record<string, unknown>, key: string): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-/** Cumulative counters carried inside `usage_update._meta` as flat cognition.ai keys. */
+/**
+ * Counters carried inside `usage_update._meta` as flat cognition.ai keys.
+ * `inputTokens` is the full context of that model call and `outputTokens`
+ * that call's output — not a running session total — so they are reported
+ * as-is.
+ */
 function countersOf(update: Record<string, unknown>): UsageUpdateMeta {
   const meta = metaOf(update);
   return {
@@ -72,29 +77,6 @@ function countersOf(update: Record<string, unknown>): UsageUpdateMeta {
     used: numberAt(update, "used") || numberAt(meta, "used"),
     size: numberAt(update, "size") || numberAt(meta, "size"),
   };
-}
-
-function deltaOf(current: SessionUsageBaseline, baseline: SessionUsageBaseline): SessionUsageBaseline {
-  return {
-    inputTokens: Math.max(0, current.inputTokens - baseline.inputTokens),
-    outputTokens: Math.max(0, current.outputTokens - baseline.outputTokens),
-    cachedReadTokens: Math.max(0, current.cachedReadTokens - baseline.cachedReadTokens),
-    cachedWriteTokens: Math.max(0, current.cachedWriteTokens - baseline.cachedWriteTokens),
-  };
-}
-
-function readBaseline(session: Session): SessionUsageBaseline {
-  const stored = (session as unknown as Record<string, unknown>).__usageBaseline;
-  if (typeof stored === "object" && stored !== null) {
-    const r = stored as Record<string, unknown>;
-    return {
-      inputTokens: numberAt(r, "inputTokens"),
-      outputTokens: numberAt(r, "outputTokens"),
-      cachedReadTokens: numberAt(r, "cachedReadTokens"),
-      cachedWriteTokens: numberAt(r, "cachedWriteTokens"),
-    };
-  }
-  return { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 };
 }
 
 /** Format one internal (non-bridged) tool call as a single display line, capped at 500 chars. */
@@ -157,7 +139,6 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   const turnTimeoutMs = opts.turnTimeoutMs ?? TURN_TIMEOUT;
   const toolTimeoutMs = opts.toolTimeoutMs ?? TOOL_TIMEOUT;
   const batchMs = opts.batchMs ?? TOOL_BATCH_MS;
-  const baseline = readBaseline(session);
 
   let sink = ev;
   let parked = false;
@@ -170,7 +151,6 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   let batchTimer: NodeJS.Timeout | null = null;
   let turnTimer: NodeJS.Timeout | null = null;
   let lastUsage: UsageUpdateMeta | null = null;
-  let sawUsageUpdate = false;
 
   let resolveDone!: () => void;
   const done = new Promise<void>((resolve) => {
@@ -298,38 +278,27 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
     resolveDone();
   }
 
-  function turnUsage(counters: SessionUsageBaseline, used: number, size: number): TurnUsage {
-    const delta = deltaOf(counters, baseline);
-    return { ...delta, used, size };
-  }
-
   function onUsageUpdate(update: Record<string, unknown>): void {
     const c = countersOf(update);
-    // Each update's counters are session-cumulative; the emitted value is the
-    // delta since turn start, so the latest event carries the turn total —
-    // the encoder keeps the last usage event as the message's usage. The
-    // turn-start baseline itself carries the prior turn's last cumulative
-    // values via `__usageBaseline`.
     lastUsage = c;
-    sawUsageUpdate = true;
     try {
-      sink.usage(turnUsage(c, c.used, c.size));
+      sink.usage(c);
     } catch {}
   }
 
   function onPromptResultUsage(usage: AcpUsage): void {
-    if (sawUsageUpdate) return;
-    // Fallback when no usage_update ever arrived: the prompt-result counters,
-    // as a delta against the turn-start baseline. `used`/`size` are only
-    // carried by usage_update, so they are 0 here.
-    const counters: SessionUsageBaseline = {
-      inputTokens: numberAt(usage, "inputTokens"),
-      outputTokens: numberAt(usage, "outputTokens"),
-      cachedReadTokens: numberAt(usage, "cachedReadTokens"),
-      cachedWriteTokens: numberAt(usage, "cachedWriteTokens"),
-    };
+    // The prompt result is authoritative and arrives after every update, so
+    // it is the last usage event and the encoder keeps it. `used`/`size` are
+    // only carried by usage_update; reuse the latest for the usage card.
     try {
-      sink.usage(turnUsage(counters, 0, 0));
+      sink.usage({
+        inputTokens: numberAt(usage, "inputTokens"),
+        outputTokens: numberAt(usage, "outputTokens"),
+        cachedReadTokens: numberAt(usage, "cachedReadTokens"),
+        cachedWriteTokens: numberAt(usage, "cachedWriteTokens"),
+        used: lastUsage?.used ?? 0,
+        size: lastUsage?.size ?? 0,
+      });
     } catch {}
   }
 
@@ -341,14 +310,6 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
       // resolves tool calls instantly, so the prompt can outrun the batch
       // window. Flush synchronously so the ordering toolUse→end is stable.
       flushBatch();
-    }
-    if (lastUsage) {
-      (session as unknown as Record<string, unknown>).__usageBaseline = {
-        inputTokens: lastUsage.inputTokens,
-        outputTokens: lastUsage.outputTokens,
-        cachedReadTokens: lastUsage.cachedReadTokens,
-        cachedWriteTokens: lastUsage.cachedWriteTokens,
-      };
     }
     endSegment(stopReason);
     if (activeTurns.get(session) === turn) activeTurns.delete(session);

@@ -121,8 +121,13 @@ async function acquireSession(): Promise<Session> {
  * turn.resolveToolResult) leaves the turn parked, which is what the batching
  * test asserts.
  */
-async function startWith(steps: unknown[], events: ReturnType<typeof recorder>, opts: TurnOpts = {}) {
-  process.env.DEVIN_ACP_SCENARIO = JSON.stringify({ steps });
+async function startWith(
+  steps: unknown[],
+  events: ReturnType<typeof recorder>,
+  opts: TurnOpts = {},
+  extra: Record<string, unknown> = {},
+) {
+  process.env.DEVIN_ACP_SCENARIO = JSON.stringify({ steps, ...extra });
   ev = events;
   const session = await acquireSession();
   const t = startTurn(session, [{ type: "text", text: "hi" }], events, opts);
@@ -231,7 +236,7 @@ describe("turn state machine", () => {
     expect(t.pending.size).toBe(0);
   });
 
-  it("reports usage updates as cumulative deltas since turn start", async () => {
+  it("reports each usage update's raw values", async () => {
     const events = recorder();
     const t = await startWith(
       [
@@ -261,6 +266,41 @@ describe("turn state machine", () => {
         size: 200000,
       },
     ]);
+  });
+
+  it("does not subtract an earlier turn's usage from a later turn", async () => {
+    const first = recorder();
+    const t1 = await startWith([{ type: "usage", input: 5000, output: 181, used: 5181, size: 200000 }], first);
+    await t1.done;
+    await waitFor(() => first.ends.length === 1);
+    const second = recorder();
+    const t2 = startTurn(s, [{ type: "text", text: "again" }], second);
+    await t2.done;
+    expect(second.usages.at(-1)).toMatchObject({ inputTokens: 5000, outputTokens: 181, used: 5181 });
+  });
+
+  it("emits the prompt-result usage last so it wins over usage updates", async () => {
+    const events = recorder();
+    const t = await startWith(
+      [
+        { type: "usage", input: 1000, output: 10, used: 1010, size: 200000 },
+        { type: "text", text: "done" },
+      ],
+      events,
+      {},
+      { promptUsage: { inputTokens: 1200, outputTokens: 55, cachedReadTokens: 300, cachedWriteTokens: 7 } },
+    );
+    await t.done;
+    await waitFor(() => events.ends.length === 1);
+    expect(events.usages).toHaveLength(2);
+    expect(events.usages.at(-1)).toEqual({
+      inputTokens: 1200,
+      outputTokens: 55,
+      cachedReadTokens: 300,
+      cachedWriteTokens: 7,
+      used: 1010,
+      size: 200000,
+    });
   });
 
   it("returns false for an unknown tool id", async () => {

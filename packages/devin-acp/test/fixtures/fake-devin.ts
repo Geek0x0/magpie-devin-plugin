@@ -38,6 +38,10 @@ type Scenario = {
   steps: Step[];
   stopReason?: AcpStopReason;
   hold?: number;
+  /** Optional `usage` object returned in the `session/prompt` result. */
+  promptUsage?: Record<string, number>;
+  /** Extra delay (ms) before replying to a prompt that was cancelled. */
+  cancelHold?: number;
 };
 
 type McpServerSpec = { name: string; command: string; args: string[] } & Record<string, unknown>;
@@ -255,6 +259,8 @@ function spawnMcpClient(spec: McpServerSpec): McpClient {
 async function handlePrompt(id: unknown, params: any): Promise<void> {
   const sessionId = String(params?.sessionId ?? "");
   const session = sessions.get(sessionId);
+  // Like real devin, a cancel only applies to the prompt in flight.
+  if (session) session.cancelled = false;
   writeTraceEvent((t) => t.prompts.push(params));
 
   let mcpClient = null as McpClient | null;
@@ -345,8 +351,11 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
     }
 
     if (mcpErrored) return;
+    if (session?.cancelled && scenario.cancelHold && scenario.cancelHold > 0) {
+      await new Promise((resolve) => setTimeout(resolve, scenario.cancelHold));
+    }
     const stopReason: AcpStopReason = session?.cancelled ? "cancelled" : scenario.stopReason ?? "end_turn";
-    reply(id, { stopReason });
+    reply(id, scenario.promptUsage ? { stopReason, usage: scenario.promptUsage } : { stopReason });
   } finally {
     mcpClient?.close();
   }
