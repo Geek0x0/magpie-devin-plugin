@@ -9,6 +9,11 @@ function rawEvents(raw: string): any[] {
     .map((l) => JSON.parse(l.slice(6)));
 }
 
+function rawEventsMessageStart(raw: string): { data: string } {
+  const f = raw.split("\n\n").find((x) => x.startsWith("event: message_start"))!;
+  return { data: f.split("\n")[1].slice(6) };
+}
+
 describe("anthropic encoder", () => {
   it("never emits tool_result in the assistant message", async () => {
     const { events, response } = createStreamEncoder({ model: "m", thinking: true, internalTools: true, stream: true });
@@ -84,5 +89,50 @@ describe("anthropic encoder", () => {
       toAcpBlocks({ role: "user", content: [{ type: "text", text: "t" }, { type: "tool_result", tool_use_id: "x", content: "y" }] }),
     ).toEqual([{ type: "text", text: "t" }]);
     expect(toAcpBlocks({ role: "user", content: [] })).toEqual([{ type: "text", text: "" }]);
+  });
+  it("drops thought chunks when thinking is off", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: false, internalTools: true, stream: true });
+    events.thought("secret");
+    events.text("hi");
+    events.end("end_turn");
+    const raw = await response().text();
+    expect(raw).not.toContain("thinking");
+    expect(raw).not.toContain("secret");
+    expect(raw).toContain('"text_delta"');
+  });
+  it("uses the exact event names and order for a plain text turn", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: false, internalTools: true, stream: true });
+    events.text("hi");
+    events.end("end_turn");
+    const raw = await response().text();
+    const frames = raw.split("\n\n").filter(Boolean);
+    expect(frames.every((f) => f.startsWith("event: "))).toBe(true);
+    expect(frames.map((f) => f.split("\n")[0].slice(7))).toEqual([
+      "message_start",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "message_delta",
+      "message_stop",
+    ]);
+    expect(JSON.parse(rawEventsMessageStart(raw).data).message.usage).toEqual({
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    });
+  });
+  it("emits a single error frame on stream error", async () => {
+    const { events, response } = createStreamEncoder({ model: "m", thinking: false, internalTools: true, stream: true });
+    events.text("x");
+    events.error(new Error("boom"));
+    const raw = await response().text();
+    const frames = raw.split("\n\n").filter(Boolean);
+    const errs = frames.filter((f) => f.startsWith("event: error\n"));
+    expect(errs).toHaveLength(1);
+    expect(JSON.parse(errs[0].split("\n")[1].slice(6))).toEqual({ type: "error", error: { type: "api_error", message: "boom" } });
+    expect(frames.at(-1)).toBe(errs[0]);
+    expect(raw).not.toContain("message_delta");
+    expect(raw).not.toContain("message_stop");
   });
 });

@@ -134,7 +134,7 @@ export function createStreamEncoder(opts: { model: string; thinking: boolean; in
   };
 
   frame("message_start", {
-    message: { id, type: "message", role: "assistant", model: opts.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+    message: { id, type: "message", role: "assistant", model: opts.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
   });
 
   const events: TurnEvents = {
@@ -145,7 +145,7 @@ export function createStreamEncoder(opts: { model: string; thinking: boolean; in
       frame("content_block_delta", { index, delta: { type: "text_delta", text: d } });
     },
     thought(d) {
-      if (done) return;
+      if (done || !opts.thinking) return;
       writeThinking(d);
     },
     internalTool(line) {
