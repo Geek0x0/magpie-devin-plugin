@@ -140,7 +140,7 @@ function notify(method: string, params: unknown): void {
 
 // ---- session state ----
 
-type Session = { sessionId: string; cwd: string; mcpServers: McpServerSpec[]; cancelled: boolean };
+type Session = { sessionId: string; cwd: string; mcpServers: McpServerSpec[]; cancelled: boolean; inFlight?: number };
 const sessions = new Map<string, Session>();
 let nextSessionId = 1;
 
@@ -262,7 +262,14 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
   const session = sessions.get(sessionId);
   // Like real devin, a cancel only applies to the prompt in flight.
   if (session) session.cancelled = false;
-  writeTraceEvent((t) => t.prompts.push(params));
+  const overlapping = (session?.inFlight ?? 0) > 0;
+  if (session) session.inFlight = (session.inFlight ?? 0) + 1;
+  writeTraceEvent((t) => {
+    t.prompts.push(params);
+    // A prompt sent while an earlier one on the same session has not yet
+    // replied: real devin would interleave the two turns.
+    if (overlapping) (t as Trace & { overlaps?: number }).overlaps = ((t as Trace & { overlaps?: number }).overlaps ?? 0) + 1;
+  });
 
   let mcpClient = null as McpClient | null;
   const getMcpClient = (): McpClient | null => {
@@ -377,6 +384,7 @@ async function handlePrompt(id: unknown, params: any): Promise<void> {
     const stopReason: AcpStopReason = session?.cancelled ? "cancelled" : scenario.stopReason ?? "end_turn";
     reply(id, scenario.promptUsage ? { stopReason, usage: scenario.promptUsage } : { stopReason });
   } finally {
+    if (session) session.inFlight = Math.max(0, (session.inFlight ?? 1) - 1);
     mcpClient?.close();
   }
 }

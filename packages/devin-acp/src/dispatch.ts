@@ -102,13 +102,27 @@ export function decideAction(session: Session, parsed: ParsedRequest, ctx: { too
 
 type Started = { response: Response; settled: Promise<void> }
 const RETRY = Symbol("retry")
+const CANCEL_WAIT_MS = 5_000
+
+/** True when `p` settles within `ms`. */
+function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  const cap = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
+    timer.unref?.()
+  })
+  return Promise.race([p.then(() => true, () => true), cap]).finally(() => clearTimeout(timer))
+}
 
 export function buildFetch(deps: {
   pool: Pool
   options: PluginOptions
   readAuthStatus: () => Promise<AuthStatus>
+  /** How long to wait for a cancelled prompt to return before evicting its session. */
+  cancelWaitMs?: number
 }): (input: string | URL | Request, init?: RequestInit) => Promise<Response> {
   const { pool, options } = deps
+  const cancelWaitMs = deps.cancelWaitMs ?? CANCEL_WAIT_MS
   const locks = new Map<string, Promise<unknown>>()
 
   // pool.acquire is not deduplicated, so acquire/evict for one key is serialized here.
@@ -251,10 +265,14 @@ export function buildFetch(deps: {
       let action = decideAction(session, parsed, { toolHash, turn })
       if (action.kind === "resume") return resume(session, turn!, action.results)
 
-      // A parked turn that is not being resumed: cancel it, fail its pending tool calls.
+      // A parked, aborted or timed-out turn that is not being resumed: cancel
+      // it, fail its pending tool calls, and wait until its prompt has really
+      // returned so two prompts never run on one ACP session at once.
       if (turn) {
         turn.cancel()
+        const returned = await settlesWithin(turn.finished, cancelWaitMs)
         turn = undefined
+        if (!returned) session = await replace()
       }
       if (session.model !== parsed.model) {
         try {

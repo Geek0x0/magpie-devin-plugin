@@ -11,7 +11,16 @@ import { Pool } from "../src/pool.ts"
 import type { AcpStopReason } from "../src/types.ts"
 
 type Step = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "toolCall"; name: string; input: unknown }
-type FetchOpts = { signedIn?: boolean; model?: string; binary?: string; steps?: Step[]; hold?: number; stopReason?: AcpStopReason }
+type FetchOpts = {
+  signedIn?: boolean
+  model?: string
+  binary?: string
+  steps?: Step[]
+  hold?: number
+  cancelHold?: number
+  stopReason?: AcpStopReason
+  cancelWaitMs?: number
+}
 
 const BINARY = fileURLToPath(new URL("./fixtures/fake-devin", import.meta.url))
 const pools: Pool[] = []
@@ -27,6 +36,7 @@ function fetchWith(o: FetchOpts = {}) {
     models: o.model ? ["adaptive", o.model] : ["adaptive"],
     steps: o.steps ?? [{ type: "text", text: "ok" }],
     hold: o.hold,
+    cancelHold: o.cancelHold,
     stopReason: o.stopReason,
   })
   const pool = new Pool({
@@ -43,11 +53,12 @@ function fetchWith(o: FetchOpts = {}) {
     pool,
     options: {},
     readAuthStatus: async () => ({ signedIn: o.signedIn !== false }),
+    cancelWaitMs: o.cancelWaitMs,
   })
 }
 
 const poolOf = () => current!
-const traceOf = () => JSON.parse(readFileSync(tracePath, "utf8")) as { prompts: any[]; cancels: any[] }
+const traceOf = () => JSON.parse(readFileSync(tracePath, "utf8")) as { prompts: any[]; cancels: any[]; overlaps?: number }
 const url = () => "http://127.0.0.1:0/devin-acp/v1/messages"
 const req = (body: unknown): RequestInit => ({
   method: "POST",
@@ -204,6 +215,53 @@ describe("fetch", () => {
     expect(t.prompts[1].sessionId).toBe(t.prompts[0].sessionId)
     expect(JSON.stringify(t.prompts[1])).toContain("never mind")
     expect(JSON.stringify(t.prompts[1])).not.toContain("[tool_result]")
+  })
+
+  it("waits for a cancelled parked prompt to return before the next prompt", async () => {
+    const f = fetchWith({ steps: [{ type: "toolCall", name: "read_file", input: {} }], cancelHold: 300 })
+    const tools = [{ name: "read_file", description: "", input_schema: { type: "object" } }]
+    const q = { role: "user", content: "hi" }
+    const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+    const a = r1.content.find((c: any) => c.type === "tool_use")
+    const r2 = await f(url(), req({ model: "adaptive", tools, messages: [q, { role: "assistant", content: [a] }, { role: "user", content: "next" }] }))
+    expect(r2.status).toBe(200)
+    await r2.text()
+    const t = traceOf()
+    expect(t.prompts.length).toBe(2)
+    expect(t.prompts[1].sessionId).toBe(t.prompts[0].sessionId)
+    expect(t.overlaps ?? 0).toBe(0)
+  })
+
+  it("waits for an aborted prompt to return before the next prompt", async () => {
+    const f = fetchWith({ steps: [{ type: "text", text: "slow" }], hold: 400 })
+    const u1 = { role: "user", content: "one" }
+    const ac = new AbortController()
+    const r1 = await f(url(), { ...req({ model: "adaptive", stream: true, messages: [u1] }), signal: ac.signal })
+    const reader = r1.body!.getReader()
+    await reader.read()
+    ac.abort()
+    const r2 = await f(url(), req({ model: "adaptive", messages: [u1, { role: "assistant", content: "slow" }, { role: "user", content: "two" }] }))
+    expect(r2.status).toBe(200)
+    await r2.text()
+    const t = traceOf()
+    expect(t.prompts.length).toBe(2)
+    expect(t.overlaps ?? 0).toBe(0)
+  })
+
+  it("evicts the session when a cancelled prompt never returns", async () => {
+    const f = fetchWith({ steps: [{ type: "toolCall", name: "read_file", input: {} }], cancelHold: 5000, cancelWaitMs: 100 })
+    const tools = [{ name: "read_file", description: "", input_schema: { type: "object" } }]
+    const q = { role: "user", content: "hi" }
+    const r1 = await (await f(url(), req({ model: "adaptive", tools, messages: [q] }))).json()
+    const a = r1.content.find((c: any) => c.type === "tool_use")
+    const before = (poolOf() as any).sessions.get("s1")
+    const r2 = await f(url(), req({ model: "adaptive", tools, messages: [q, { role: "assistant", content: [a] }, { role: "user", content: "next" }] }))
+    expect(r2.status).toBe(200)
+    await r2.text()
+    const after = (poolOf() as any).sessions.get("s1")
+    expect(after).not.toBe(before)
+    expect(before.client.alive).toBe(false)
+    expect(poolOf().live).toBe(1)
   })
 
   it("does not replay when a content-derived key sees different history", async () => {

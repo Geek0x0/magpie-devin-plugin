@@ -33,6 +33,8 @@ export type Turn = {
   resolveToolResult(id: string, text: string, isError: boolean, ev?: TurnEvents): boolean;
   cancel(): void;
   done: Promise<void>;
+  /** Resolves once the ACP `session/prompt` has actually returned (or failed). */
+  finished: Promise<void>;
 };
 
 export type TurnOpts = {
@@ -152,6 +154,12 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   let turnTimer: NodeJS.Timeout | null = null;
   let lastUsage: UsageUpdateMeta | null = null;
 
+  let cancelled = false;
+  let resolveFinished!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    resolveFinished = resolve;
+  });
+
   let resolveDone!: () => void;
   const done = new Promise<void>((resolve) => {
     resolveDone = resolve;
@@ -248,6 +256,8 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
   }
 
   function cancel(): void {
+    if (cancelled || settled) return;
+    cancelled = true;
     for (const [id, timer] of toolTimers) clearTimeout(timer);
     toolTimers.clear();
     for (const id of [...pending.keys()]) {
@@ -427,6 +437,7 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
     },
     cancel,
     done,
+    finished,
   };
 
   activeTurns.set(session, turn);
@@ -442,7 +453,9 @@ export function startTurn(session: Session, prompt: unknown[], ev: TurnEvents, o
 
   void session.client
     .prompt(session.sessionId, prompt, { onUpdate, onUsage: onPromptResultUsage })
-    .then((stopReason) => finalize(stopReason), fail);
+    .then((stopReason) => finalize(stopReason), fail)
+    .catch(() => {})
+    .finally(resolveFinished);
 
   return turn;
 }
